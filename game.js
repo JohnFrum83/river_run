@@ -6,20 +6,23 @@
 
    File structure
    --------------
-   1. CONFIG        Tuning values (speeds, river shape, player size).
+   1. CONFIG        Tuning values (speeds, river, shots, enemies, scores).
    2. Seeded RNG    Deterministic random numbers from a seed.
-   3. Input         Keyboard state (arrows + WASD).
+   3. Input         Keyboard state (arrows + WASD + Space).
    4. River         Waypoints, interpolation, collision tests.
    5. Player        Position, movement, drawing.
-   6. Game state    Start, crash, restart.
-   7. Update        Move camera and player each frame.
-   8. Draw          River, aircraft, crash overlay, debug HUD.
-   9. Loop / boot   requestAnimationFrame, resize, startup.
+   6. Shots         Player projectiles (max two on screen).
+   7. Enemies       Boats, helicopters, planes. Spawn in water only.
+   8. Game state    Start, crash, restart, score.
+   9. Update        Move camera, player, shots, and enemies each frame.
+  10. Draw          River, enemies, shots, aircraft, HUD, overlays.
+  11. Loop / boot   requestAnimationFrame, resize, startup.
 
    Where to tweak feel
    -------------------
    Change values in CONFIG below. You do not need to hunt through the file.
-   Scroll speeds, river width, island chance, and player speed all live there.
+   Scroll speeds, river width, shot limit, spawn distance, enemy speeds,
+   fuel (later), and point values all live there.
    ============================================================================= */
 
 const CONFIG = {
@@ -38,8 +41,11 @@ const CONFIG = {
   PLAYER_HIT_H: 20,
 
   // River shape. Width is a fraction of the screen.
-  RIVER_MIN_WIDTH: 0.30,
-  RIVER_MAX_WIDTH: 0.80,
+  // Min is 50% wider than the first sprint (0.30 → 0.45). Max is capped
+  // so a little bank always remains on each side.
+  RIVER_MIN_WIDTH: 0.45,
+  RIVER_MAX_WIDTH: 0.90,
+  RIVER_START_WIDTH: 0.90,
   BANK_MARGIN: 10,
   WAYPOINT_SPACING: 130,
   CENTER_WANDER: 78,
@@ -48,7 +54,23 @@ const CONFIG = {
   ISLAND_CONTINUE: 0.62,
   ISLAND_MIN_W: 32,
   ISLAND_MAX_W: 88,
-  ISLAND_WATER_GAP: 28,
+  ISLAND_WATER_GAP: 42,
+
+  // Shots
+  MAX_SHOTS: 2,
+  SHOT_SPEED: 480,
+  SHOT_W: 3,
+  SHOT_H: 12,
+
+  // Enemies
+  MAX_ENEMIES: 6,
+  SPAWN_EVERY: 260,
+  BOAT_DRIFT: 42,
+  HELI_SPEED: 95,
+  PLANE_SPEED: 240,
+  BOAT_SCORE: 30,
+  HELI_SCORE: 60,
+  PLANE_SCORE: 100,
 
   // Drawing
   WATER_STRIPE: 10,
@@ -66,6 +88,13 @@ const COLORS = {
   playerWing: "#c9a428",
   playerCockpit: "#1e2a22",
   playerOutline: "#3a2e10",
+  shot: "#fff4c2",
+  boat: "#c45a2a",
+  boatCabin: "#5a2e1c",
+  heli: "#6aa08a",
+  heliRotor: "#d8e0d0",
+  plane: "#d24a4a",
+  planeWing: "#f0d0c8",
   overlay: "rgba(8, 10, 8, 0.62)",
   text: "#f2efe4",
   debug: "#c8f0a8",
@@ -101,6 +130,10 @@ function smoothstep(t) {
   return t * t * (3 - 2 * t);
 }
 
+function boxesOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
+  return Math.abs(ax - bx) * 2 < aw + bw && Math.abs(ay - by) * 2 < ah + bh;
+}
+
 // -----------------------------------------------------------------------------
 // 3. Input
 // -----------------------------------------------------------------------------
@@ -128,6 +161,10 @@ function isSlowDown(key) {
   return key === "ArrowDown" || key === "s" || key === "S";
 }
 
+function isFire(key) {
+  return key === " " || key === "Spacebar";
+}
+
 function bindInput() {
   window.addEventListener("keydown", function (event) {
     const block = [
@@ -146,6 +183,10 @@ function bindInput() {
     if (isSteerRight(event.key)) keys.right = true;
     if (isSpeedUp(event.key)) keys.up = true;
     if (isSlowDown(event.key)) keys.down = true;
+
+    if (isFire(event.key) && !event.repeat) {
+      tryFire();
+    }
 
     if (event.key === "f" || event.key === "F") {
       game.debug = !game.debug;
@@ -186,7 +227,7 @@ function generateWaypoint(index) {
   if (index <= 1) {
     return {
       center: CONFIG.WIDTH / 2,
-      width: CONFIG.WIDTH * 0.62,
+      width: CONFIG.WIDTH * CONFIG.RIVER_START_WIDTH,
       islandW: 0,
       islandOff: 0,
     };
@@ -273,6 +314,32 @@ function isLandAt(x, worldY) {
   return false;
 }
 
+function isWaterX(x, worldY, pad) {
+  return !isLandAt(x - pad, worldY) && !isLandAt(x + pad, worldY) && !isLandAt(x, worldY);
+}
+
+function pickWaterX(worldY, pad, rng) {
+  const slice = getSlice(worldY);
+  const gaps = [];
+
+  function addGap(from, to) {
+    if (to - from > pad * 2 + 8) {
+      gaps.push([from + pad + 4, to - pad - 4]);
+    }
+  }
+
+  if (slice.hasIsland) {
+    addGap(slice.left, slice.islandLeft);
+    addGap(slice.islandRight, slice.right);
+  } else {
+    addGap(slice.left, slice.right);
+  }
+
+  if (!gaps.length) return null;
+  const gap = gaps[Math.floor(rng() * gaps.length)];
+  return lerp(gap[0], gap[1], rng());
+}
+
 function playerHitsLand() {
   const hw = CONFIG.PLAYER_HIT_W / 2;
   const hh = CONFIG.PLAYER_HIT_H / 2;
@@ -333,6 +400,10 @@ function currentScrollSpeed() {
   return CONFIG.SCROLL_BASE;
 }
 
+function playerWorldY() {
+  return screenToWorldY(CONFIG.PLAYER_SCREEN_Y);
+}
+
 function drawPlayer(ctx) {
   const x = player.x;
   const y = CONFIG.PLAYER_SCREEN_Y;
@@ -376,13 +447,256 @@ function drawPlayer(ctx) {
 }
 
 // -----------------------------------------------------------------------------
-// 6. Game state
+// 6. Shots
+// -----------------------------------------------------------------------------
+
+const shots = [];
+
+function clearShots() {
+  shots.length = 0;
+}
+
+function tryFire() {
+  if (game.state !== "playing") return;
+  if (shots.length >= CONFIG.MAX_SHOTS) return;
+  shots.push({
+    x: player.x,
+    worldY: playerWorldY() + 22,
+  });
+}
+
+function updateShots(dt) {
+  for (let i = shots.length - 1; i >= 0; i -= 1) {
+    shots[i].worldY += CONFIG.SHOT_SPEED * dt;
+    const screenY = worldToScreenY(shots[i].worldY);
+    if (screenY < -16) {
+      shots.splice(i, 1);
+    }
+  }
+}
+
+function drawShots(ctx) {
+  ctx.fillStyle = COLORS.shot;
+  for (let i = 0; i < shots.length; i += 1) {
+    const shot = shots[i];
+    const y = worldToScreenY(shot.worldY);
+    ctx.fillRect(shot.x - CONFIG.SHOT_W / 2, y - CONFIG.SHOT_H, CONFIG.SHOT_W, CONFIG.SHOT_H);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 7. Enemies
+// -----------------------------------------------------------------------------
+
+const enemies = [];
+
+function clearEnemies() {
+  enemies.length = 0;
+}
+
+function enemySize(type) {
+  if (type === "boat") return { w: 22, h: 12 };
+  if (type === "heli") return { w: 18, h: 16 };
+  return { w: 26, h: 10 };
+}
+
+function enemyScore(type) {
+  if (type === "boat") return CONFIG.BOAT_SCORE;
+  if (type === "heli") return CONFIG.HELI_SCORE;
+  return CONFIG.PLANE_SCORE;
+}
+
+function spawnEnemy() {
+  if (enemies.length >= CONFIG.MAX_ENEMIES) return;
+
+  game.spawnIndex += 1;
+  const rng = makeRng(mixSeed(game.seed, 900000 + game.spawnIndex));
+  const roll = rng();
+  let type = "boat";
+  if (roll > 0.72) type = "plane";
+  else if (roll > 0.4) type = "heli";
+
+  const size = enemySize(type);
+  let worldY = game.cameraY + CONFIG.HEIGHT - 48;
+  let x = null;
+  for (let n = 0; n < 10 && x === null; n += 1) {
+    x = pickWaterX(worldY + n * 20, size.w / 2, rng);
+    if (x !== null) worldY = worldY + n * 20;
+  }
+  if (x === null) return;
+
+  let vx = 0;
+  if (type === "boat") vx = (rng() < 0.5 ? -1 : 1) * CONFIG.BOAT_DRIFT;
+  if (type === "heli") vx = (rng() < 0.5 ? -1 : 1) * CONFIG.HELI_SPEED;
+  if (type === "plane") {
+    const slice = getSlice(worldY);
+    const mid = (slice.left + slice.right) / 2;
+    vx = (x < mid ? 1 : -1) * CONFIG.PLANE_SPEED;
+  }
+
+  enemies.push({
+    type: type,
+    x: x,
+    worldY: worldY,
+    vx: vx,
+    w: size.w,
+    h: size.h,
+  });
+}
+
+function moveOnWater(enemy, dt) {
+  const nextX = enemy.x + enemy.vx * dt;
+  if (isWaterX(nextX, enemy.worldY, enemy.w / 2)) {
+    enemy.x = nextX;
+    return true;
+  }
+  return false;
+}
+
+function updateEnemies(dt) {
+  if (game.cameraY - game.lastSpawnAt >= CONFIG.SPAWN_EVERY) {
+    game.lastSpawnAt = game.cameraY;
+    spawnEnemy();
+  }
+
+  for (let i = enemies.length - 1; i >= 0; i -= 1) {
+    const enemy = enemies[i];
+
+    if (enemy.type === "plane") {
+      if (!moveOnWater(enemy, dt)) {
+        enemies.splice(i, 1);
+        continue;
+      }
+    } else {
+      if (!moveOnWater(enemy, dt)) {
+        enemy.vx *= -1;
+        moveOnWater(enemy, dt);
+      }
+    }
+
+    const screenY = worldToScreenY(enemy.worldY);
+    if (screenY > CONFIG.HEIGHT + 40) {
+      enemies.splice(i, 1);
+    }
+  }
+}
+
+function resolveHits() {
+  for (let s = shots.length - 1; s >= 0; s -= 1) {
+    const shot = shots[s];
+    for (let e = enemies.length - 1; e >= 0; e -= 1) {
+      const enemy = enemies[e];
+      if (
+        boxesOverlap(
+          shot.x,
+          shot.worldY,
+          CONFIG.SHOT_W,
+          CONFIG.SHOT_H,
+          enemy.x,
+          enemy.worldY,
+          enemy.w,
+          enemy.h
+        )
+      ) {
+        addScore(enemyScore(enemy.type));
+        enemies.splice(e, 1);
+        shots.splice(s, 1);
+        break;
+      }
+    }
+  }
+}
+
+function playerHitsEnemy() {
+  const py = playerWorldY();
+  for (let i = 0; i < enemies.length; i += 1) {
+    const enemy = enemies[i];
+    if (
+      boxesOverlap(
+        player.x,
+        py,
+        CONFIG.PLAYER_HIT_W,
+        CONFIG.PLAYER_HIT_H,
+        enemy.x,
+        enemy.worldY,
+        enemy.w,
+        enemy.h
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function drawBoat(ctx, x, y) {
+  ctx.fillStyle = COLORS.boat;
+  ctx.beginPath();
+  ctx.moveTo(x - 11, y + 5);
+  ctx.lineTo(x - 8, y - 5);
+  ctx.lineTo(x + 8, y - 5);
+  ctx.lineTo(x + 11, y + 5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = COLORS.boatCabin;
+  ctx.fillRect(x - 4, y - 3, 8, 6);
+}
+
+function drawHeli(ctx, x, y) {
+  const spin = game.time * 14;
+  ctx.strokeStyle = COLORS.heliRotor;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(x - Math.cos(spin) * 12, y - 8 - Math.sin(spin) * 3);
+  ctx.lineTo(x + Math.cos(spin) * 12, y - 8 + Math.sin(spin) * 3);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  ctx.fillStyle = COLORS.heli;
+  ctx.beginPath();
+  ctx.arc(x, y, 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(x + 8, y - 2, 8, 3);
+  ctx.fillRect(x - 8, y + 5, 16, 2);
+}
+
+function drawFoePlane(ctx, x, y, vx) {
+  const dir = vx < 0 ? -1 : 1;
+  ctx.fillStyle = COLORS.planeWing;
+  ctx.fillRect(x - 12, y - 2, 24, 4);
+  ctx.fillStyle = COLORS.plane;
+  ctx.beginPath();
+  ctx.moveTo(x + dir * 14, y);
+  ctx.lineTo(x - dir * 10, y - 5);
+  ctx.lineTo(x - dir * 10, y + 5);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawEnemies(ctx) {
+  for (let i = 0; i < enemies.length; i += 1) {
+    const enemy = enemies[i];
+    const y = worldToScreenY(enemy.worldY);
+    if (y < -30 || y > CONFIG.HEIGHT + 30) continue;
+    if (enemy.type === "boat") drawBoat(ctx, enemy.x, y);
+    else if (enemy.type === "heli") drawHeli(ctx, enemy.x, y);
+    else drawFoePlane(ctx, enemy.x, y, enemy.vx);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Game state
 // -----------------------------------------------------------------------------
 
 const game = {
   state: "playing",
   seed: 1,
   cameraY: 0,
+  time: 0,
+  score: 0,
+  highScore: 0,
+  lastSpawnAt: 0,
+  spawnIndex: 0,
   debug: false,
   fps: 0,
   fpsAccum: 0,
@@ -393,11 +707,22 @@ function newSeed() {
   return (Math.floor(Math.random() * 0xffffffff) || 1) >>> 0;
 }
 
+function addScore(points) {
+  game.score += points;
+  if (game.score > game.highScore) game.highScore = game.score;
+}
+
 function startRun(freshSeed) {
   if (freshSeed) game.seed = newSeed();
   clearRiver();
+  clearShots();
+  clearEnemies();
   game.state = "playing";
   game.cameraY = 0;
+  game.time = 0;
+  game.score = 0;
+  game.lastSpawnAt = -CONFIG.SPAWN_EVERY + 80;
+  game.spawnIndex = 0;
   resetPlayer();
 }
 
@@ -407,16 +732,20 @@ function crash() {
 }
 
 // -----------------------------------------------------------------------------
-// 7. Update
+// 9. Update
 // -----------------------------------------------------------------------------
 
 function update(dt) {
   if (game.state !== "playing") return;
 
+  game.time += dt;
   game.cameraY += currentScrollSpeed() * dt;
   movePlayer(dt);
+  updateShots(dt);
+  updateEnemies(dt);
+  resolveHits();
 
-  if (playerHitsLand()) {
+  if (playerHitsLand() || playerHitsEnemy()) {
     crash();
   }
 
@@ -434,7 +763,7 @@ function updateFps(dt) {
 }
 
 // -----------------------------------------------------------------------------
-// 8. Draw
+// 10. Draw
 // -----------------------------------------------------------------------------
 
 function drawRiver(ctx) {
@@ -473,6 +802,16 @@ function drawRiver(ctx) {
   }
 }
 
+function drawHud(ctx) {
+  ctx.fillStyle = COLORS.text;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.font = "bold 16px Courier New, monospace";
+  ctx.fillText("SCORE " + game.score, 8, 8);
+  ctx.font = "14px Courier New, monospace";
+  ctx.fillText("HI " + game.highScore, 8, 28);
+}
+
 function drawCrashOverlay(ctx) {
   ctx.fillStyle = COLORS.overlay;
   ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
@@ -491,20 +830,23 @@ function drawDebug(ctx) {
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   ctx.font = "12px Courier New, monospace";
-  ctx.fillText("FPS " + game.fps, 8, 8);
-  ctx.fillText("SEED " + game.seed, 8, 24);
+  ctx.fillText("FPS " + game.fps, 8, 50);
+  ctx.fillText("SEED " + game.seed, 8, 66);
 }
 
 function draw(ctx) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   drawRiver(ctx);
+  drawEnemies(ctx);
+  drawShots(ctx);
   drawPlayer(ctx);
   if (game.state === "crashed") drawCrashOverlay(ctx);
+  drawHud(ctx);
   if (game.debug) drawDebug(ctx);
 }
 
 // -----------------------------------------------------------------------------
-// 9. Loop / boot
+// 11. Loop / boot
 // -----------------------------------------------------------------------------
 
 const canvas = document.getElementById("game");
