@@ -6,23 +6,25 @@
 
    File structure
    --------------
-   1. CONFIG        Tuning values (speeds, river, shots, enemies, scores).
+   1. CONFIG        Tuning values (speeds, river, shots, enemies, fuel, bridges).
    2. Seeded RNG    Deterministic random numbers from a seed.
    3. Input         Keyboard state (arrows + WASD + Space).
    4. River         Waypoints, interpolation, collision tests.
    5. Player        Position, movement, drawing.
    6. Shots         Player projectiles (max two on screen).
    7. Enemies       Boats, helicopters, planes. Spawn in water only.
-   8. Game state    Start, crash, restart, score.
-   9. Update        Move camera, player, shots, and enemies each frame.
-  10. Draw          River, enemies, shots, aircraft, HUD, overlays.
-  11. Loop / boot   requestAnimationFrame, resize, startup.
+   8. Depots        Fuel barges: fly over to refill, or shoot for points.
+   9. Bridges       One per section; shoot to clear and advance.
+  10. Game state    Start, crash, restart, score, fuel, section.
+  11. Update        Move everything each frame.
+  12. Draw          River, units, HUD, overlays.
+  13. Loop / boot   requestAnimationFrame, resize, startup.
 
    Where to tweak feel
    -------------------
    Change values in CONFIG below. You do not need to hunt through the file.
    Scroll speeds, river width, shot limit, spawn distance, enemy speeds,
-   fuel (later), and point values all live there.
+   fuel drain, depot refill, section length, and point values all live there.
    ============================================================================= */
 
 const CONFIG = {
@@ -41,20 +43,21 @@ const CONFIG = {
   PLAYER_HIT_H: 20,
 
   // River shape. Width is a fraction of the screen.
-  // Min is 50% wider than the first sprint (0.30 → 0.45). Max is capped
-  // so a little bank always remains on each side.
-  RIVER_MIN_WIDTH: 0.45,
+  // Channels around islands stay wide enough to fly without brushing banks.
+  RIVER_MIN_WIDTH: 0.60,
   RIVER_MAX_WIDTH: 0.90,
-  RIVER_START_WIDTH: 0.90,
+  RIVER_MIN_LATE: 0.50,
+  RIVER_MAX_LATE: 0.78,
+  RIVER_START_WIDTH: 0.88,
   BANK_MARGIN: 10,
-  WAYPOINT_SPACING: 130,
-  CENTER_WANDER: 78,
-  WIDTH_WANDER: 70,
-  ISLAND_CHANCE: 0.28,
-  ISLAND_CONTINUE: 0.62,
-  ISLAND_MIN_W: 32,
-  ISLAND_MAX_W: 88,
-  ISLAND_WATER_GAP: 42,
+  WAYPOINT_SPACING: 140,
+  CENTER_WANDER: 36,
+  WIDTH_WANDER: 40,
+  ISLAND_CHANCE: 0.14,
+  ISLAND_CONTINUE: 0.40,
+  ISLAND_MIN_W: 28,
+  ISLAND_MAX_W: 52,
+  ISLAND_WATER_GAP: 96,
 
   // Shots
   MAX_SHOTS: 2,
@@ -71,6 +74,20 @@ const CONFIG = {
   BOAT_SCORE: 30,
   HELI_SCORE: 60,
   PLANE_SCORE: 100,
+  DEPOT_SCORE: 80,
+
+  // Fuel
+  FUEL_MAX: 100,
+  FUEL_DRAIN: 5.5,
+  FUEL_DRAIN_FAST: 8.5,
+  FUEL_REFILL: 42,
+
+  // Sections / bridges
+  SECTION_LENGTH: 1400,
+  BRIDGE_HEIGHT: 22,
+  DEPOT_EVERY: 640,
+  DEPOT_W: 30,
+  DEPOT_H: 16,
 
   // Drawing
   WATER_STRIPE: 10,
@@ -95,6 +112,14 @@ const COLORS = {
   heliRotor: "#d8e0d0",
   plane: "#d24a4a",
   planeWing: "#f0d0c8",
+  depot: "#e0a84a",
+  depotDrum: "#c87820",
+  bridge: "#8a8680",
+  bridgeRail: "#4a4844",
+  bridgeRoad: "#d2c878",
+  fuelOk: "#7cc46a",
+  fuelLow: "#e0c04a",
+  fuelEmpty: "#d45444",
   overlay: "rgba(8, 10, 8, 0.62)",
   text: "#f2efe4",
   debug: "#c8f0a8",
@@ -132,6 +157,42 @@ function smoothstep(t) {
 
 function boxesOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
   return Math.abs(ax - bx) * 2 < aw + bw && Math.abs(ay - by) * 2 < ah + bh;
+}
+
+function sectionCap() {
+  return Math.min(game.section, 10);
+}
+
+function riverBoundsForY(worldY) {
+  const section = Math.min(10, 1 + Math.floor(Math.max(0, worldY) / CONFIG.SECTION_LENGTH));
+  const t = (section - 1) / 9;
+  return {
+    minW: CONFIG.WIDTH * lerp(CONFIG.RIVER_MIN_WIDTH, CONFIG.RIVER_MIN_LATE, t),
+    maxW: CONFIG.WIDTH * lerp(CONFIG.RIVER_MAX_WIDTH, CONFIG.RIVER_MAX_LATE, t),
+  };
+}
+
+function spawnInterval() {
+  return Math.max(140, CONFIG.SPAWN_EVERY - (sectionCap() - 1) * 14);
+}
+
+function planeSpeedNow() {
+  return CONFIG.PLANE_SPEED + (sectionCap() - 1) * 16;
+}
+
+function maxEnemiesNow() {
+  return Math.min(10, CONFIG.MAX_ENEMIES + Math.floor((sectionCap() - 1) / 2));
+}
+
+function currentBridgeY() {
+  return game.section * CONFIG.SECTION_LENGTH;
+}
+
+function isBridgeZoneIndex(index) {
+  const y = index * CONFIG.WAYPOINT_SPACING;
+  const nearest = Math.round(y / CONFIG.SECTION_LENGTH) * CONFIG.SECTION_LENGTH;
+  if (nearest < CONFIG.SECTION_LENGTH) return false;
+  return Math.abs(y - nearest) < 110;
 }
 
 // -----------------------------------------------------------------------------
@@ -221,8 +282,9 @@ function clearRiver() {
 
 function generateWaypoint(index) {
   const rng = makeRng(mixSeed(game.seed, index));
-  const minW = CONFIG.WIDTH * CONFIG.RIVER_MIN_WIDTH;
-  const maxW = CONFIG.WIDTH * CONFIG.RIVER_MAX_WIDTH;
+  const bounds = riverBoundsForY(index * CONFIG.WAYPOINT_SPACING);
+  const minW = bounds.minW;
+  const maxW = bounds.maxW;
 
   if (index <= 1) {
     return {
@@ -246,18 +308,22 @@ function generateWaypoint(index) {
   let islandW = 0;
   let islandOff = 0;
   const roomForIsland = width - CONFIG.ISLAND_WATER_GAP * 2;
-  const keepGoing = prev.islandW > 0 && rng() < CONFIG.ISLAND_CONTINUE;
-  const startNew = prev.islandW === 0 && rng() < CONFIG.ISLAND_CHANCE;
+  const keepGoing = prev.islandW > 0 && rng() < CONFIG.ISLAND_CONTINUE && !isBridgeZoneIndex(index);
+  const startNew =
+    prev.islandW === 0 &&
+    rng() < CONFIG.ISLAND_CHANCE &&
+    !isBridgeZoneIndex(index) &&
+    width > CONFIG.WIDTH * 0.72;
 
   if ((keepGoing || startNew) && roomForIsland >= CONFIG.ISLAND_MIN_W) {
     if (keepGoing) {
-      islandW = prev.islandW + (rng() * 2 - 1) * 18;
+      islandW = prev.islandW + (rng() * 2 - 1) * 10;
     } else {
       islandW = CONFIG.ISLAND_MIN_W + rng() * (CONFIG.ISLAND_MAX_W - CONFIG.ISLAND_MIN_W);
     }
     islandW = clamp(islandW, CONFIG.ISLAND_MIN_W, Math.min(CONFIG.ISLAND_MAX_W, roomForIsland));
     const maxOff = (width - islandW) / 2 - CONFIG.ISLAND_WATER_GAP;
-    islandOff = maxOff > 0 ? (rng() * 2 - 1) * maxOff : 0;
+    islandOff = maxOff > 0 ? (rng() * 2 - 1) * maxOff * 0.25 : 0;
   }
 
   return { center: center, width: width, islandW: islandW, islandOff: islandOff };
@@ -295,7 +361,7 @@ function getSlice(worldY) {
 
   const left = center - width / 2;
   const right = center + width / 2;
-  const hasIsland = islandW > 14;
+  const hasIsland = islandW > 22;
   const islandCenter = center + islandOff;
 
   return {
@@ -507,7 +573,8 @@ function enemyScore(type) {
 }
 
 function spawnEnemy() {
-  if (enemies.length >= CONFIG.MAX_ENEMIES) return;
+  if (enemies.length >= maxEnemiesNow()) return;
+  if (Math.abs(game.cameraY + CONFIG.HEIGHT - 48 - currentBridgeY()) < 70) return;
 
   game.spawnIndex += 1;
   const rng = makeRng(mixSeed(game.seed, 900000 + game.spawnIndex));
@@ -531,7 +598,7 @@ function spawnEnemy() {
   if (type === "plane") {
     const slice = getSlice(worldY);
     const mid = (slice.left + slice.right) / 2;
-    vx = (x < mid ? 1 : -1) * CONFIG.PLANE_SPEED;
+    vx = (x < mid ? 1 : -1) * planeSpeedNow();
   }
 
   enemies.push({
@@ -554,7 +621,7 @@ function moveOnWater(enemy, dt) {
 }
 
 function updateEnemies(dt) {
-  if (game.cameraY - game.lastSpawnAt >= CONFIG.SPAWN_EVERY) {
+  if (game.cameraY - game.lastSpawnAt >= spawnInterval()) {
     game.lastSpawnAt = game.cameraY;
     spawnEnemy();
   }
@@ -584,6 +651,40 @@ function updateEnemies(dt) {
 function resolveHits() {
   for (let s = shots.length - 1; s >= 0; s -= 1) {
     const shot = shots[s];
+    let used = false;
+
+    if (Math.abs(shot.worldY - currentBridgeY()) < CONFIG.BRIDGE_HEIGHT / 2 + 8) {
+      const slice = getSlice(currentBridgeY());
+      if (shot.x > slice.left && shot.x < slice.right) {
+        destroyBridge();
+        shots.splice(s, 1);
+        continue;
+      }
+    }
+
+    for (let d = depots.length - 1; d >= 0; d -= 1) {
+      const depot = depots[d];
+      if (
+        boxesOverlap(
+          shot.x,
+          shot.worldY,
+          CONFIG.SHOT_W,
+          CONFIG.SHOT_H,
+          depot.x,
+          depot.worldY,
+          depot.w,
+          depot.h
+        )
+      ) {
+        addScore(CONFIG.DEPOT_SCORE);
+        depots.splice(d, 1);
+        shots.splice(s, 1);
+        used = true;
+        break;
+      }
+    }
+    if (used) continue;
+
     for (let e = enemies.length - 1; e >= 0; e -= 1) {
       const enemy = enemies[e];
       if (
@@ -685,6 +786,118 @@ function drawEnemies(ctx) {
 }
 
 // -----------------------------------------------------------------------------
+// 8. Depots
+// -----------------------------------------------------------------------------
+
+const depots = [];
+
+function clearDepots() {
+  depots.length = 0;
+}
+
+function spawnDepot() {
+  game.depotIndex += 1;
+  const rng = makeRng(mixSeed(game.seed, 700000 + game.depotIndex));
+  let worldY = game.cameraY + CONFIG.HEIGHT - 64;
+  if (Math.abs(worldY - currentBridgeY()) < 90) worldY += 120;
+  const x = pickWaterX(worldY, CONFIG.DEPOT_W / 2, rng);
+  if (x === null) return;
+  depots.push({
+    x: x,
+    worldY: worldY,
+    w: CONFIG.DEPOT_W,
+    h: CONFIG.DEPOT_H,
+  });
+}
+
+function updateDepots(dt) {
+  if (game.cameraY - game.lastDepotAt >= CONFIG.DEPOT_EVERY) {
+    game.lastDepotAt = game.cameraY;
+    spawnDepot();
+  }
+
+  const py = playerWorldY();
+  for (let i = depots.length - 1; i >= 0; i -= 1) {
+    const depot = depots[i];
+    if (
+      boxesOverlap(
+        player.x,
+        py,
+        CONFIG.PLAYER_HIT_W,
+        CONFIG.PLAYER_HIT_H,
+        depot.x,
+        depot.worldY,
+        depot.w,
+        depot.h
+      )
+    ) {
+      game.fuel = Math.min(CONFIG.FUEL_MAX, game.fuel + CONFIG.FUEL_REFILL * dt);
+    }
+    if (worldToScreenY(depot.worldY) > CONFIG.HEIGHT + 40) {
+      depots.splice(i, 1);
+    }
+  }
+}
+
+function drawDepot(ctx, x, y) {
+  ctx.fillStyle = COLORS.depot;
+  ctx.fillRect(x - 15, y - 7, 30, 14);
+  ctx.fillStyle = COLORS.depotDrum;
+  ctx.fillRect(x - 6, y - 10, 12, 16);
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.fillRect(x - 2, y - 12, 4, 3);
+}
+
+function drawDepots(ctx) {
+  for (let i = 0; i < depots.length; i += 1) {
+    const depot = depots[i];
+    const y = worldToScreenY(depot.worldY);
+    if (y < -30 || y > CONFIG.HEIGHT + 30) continue;
+    drawDepot(ctx, depot.x, y);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 9. Bridges
+// -----------------------------------------------------------------------------
+
+function playerHitsBridge() {
+  const bridgeY = currentBridgeY();
+  const py = playerWorldY();
+  if (Math.abs(py - bridgeY) > CONFIG.BRIDGE_HEIGHT / 2 + CONFIG.PLAYER_HIT_H / 2) {
+    return false;
+  }
+  const slice = getSlice(bridgeY);
+  return player.x > slice.left - 4 && player.x < slice.right + 4;
+}
+
+function destroyBridge() {
+  game.section += 1;
+}
+
+function drawBridge(ctx) {
+  const bridgeY = currentBridgeY();
+  const y = worldToScreenY(bridgeY);
+  if (y < -30 || y > CONFIG.HEIGHT + 30) return;
+  const slice = getSlice(bridgeY);
+  const left = slice.left;
+  const width = slice.right - slice.left;
+  const h = CONFIG.BRIDGE_HEIGHT;
+
+  ctx.fillStyle = COLORS.bridgeRail;
+  ctx.fillRect(left - 6, y - h / 2 - 3, 8, h + 16);
+  ctx.fillRect(left + width - 2, y - h / 2 - 3, 8, h + 16);
+
+  ctx.fillStyle = COLORS.bridge;
+  ctx.fillRect(left, y - h / 2, width, h);
+  ctx.fillStyle = COLORS.bridgeRoad;
+  ctx.fillRect(left, y - 2, width, 4);
+  ctx.fillStyle = COLORS.bridgeRail;
+  ctx.fillRect(left, y - h / 2, width, 3);
+  ctx.fillRect(left, y + h / 2 - 3, width, 3);
+}
+
+// -----------------------------------------------------------------------------
 // 8. Game state
 // -----------------------------------------------------------------------------
 
@@ -695,8 +908,13 @@ const game = {
   time: 0,
   score: 0,
   highScore: 0,
+  fuel: 100,
+  section: 1,
+  endReason: "crashed",
   lastSpawnAt: 0,
   spawnIndex: 0,
+  lastDepotAt: 0,
+  depotIndex: 0,
   debug: false,
   fps: 0,
   fpsAccum: 0,
@@ -717,23 +935,39 @@ function startRun(freshSeed) {
   clearRiver();
   clearShots();
   clearEnemies();
+  clearDepots();
   game.state = "playing";
+  game.endReason = "crashed";
   game.cameraY = 0;
   game.time = 0;
   game.score = 0;
+  game.fuel = CONFIG.FUEL_MAX;
+  game.section = 1;
   game.lastSpawnAt = -CONFIG.SPAWN_EVERY + 80;
   game.spawnIndex = 0;
+  game.lastDepotAt = -240;
+  game.depotIndex = 0;
   resetPlayer();
 }
 
-function crash() {
+function crash(reason) {
   game.state = "crashed";
+  game.endReason = reason || "crashed";
   keys.left = keys.right = keys.up = keys.down = false;
 }
 
 // -----------------------------------------------------------------------------
 // 9. Update
 // -----------------------------------------------------------------------------
+
+function updateFuel(dt) {
+  const drain = keys.up && !keys.down ? CONFIG.FUEL_DRAIN_FAST : CONFIG.FUEL_DRAIN;
+  game.fuel -= drain * dt;
+  if (game.fuel <= 0) {
+    game.fuel = 0;
+    crash("fuel");
+  }
+}
 
 function update(dt) {
   if (game.state !== "playing") return;
@@ -743,10 +977,14 @@ function update(dt) {
   movePlayer(dt);
   updateShots(dt);
   updateEnemies(dt);
+  updateDepots(dt);
   resolveHits();
+  updateFuel(dt);
 
-  if (playerHitsLand() || playerHitsEnemy()) {
-    crash();
+  if (game.state !== "playing") return;
+
+  if (playerHitsLand() || playerHitsEnemy() || playerHitsBridge()) {
+    crash("crashed");
   }
 
   pruneWaypoints();
@@ -810,6 +1048,31 @@ function drawHud(ctx) {
   ctx.fillText("SCORE " + game.score, 8, 8);
   ctx.font = "14px Courier New, monospace";
   ctx.fillText("HI " + game.highScore, 8, 28);
+  ctx.fillText("SECTION " + game.section, 8, 46);
+}
+
+function drawFuelGauge(ctx) {
+  const x = 40;
+  const y = CONFIG.HEIGHT - 22;
+  const w = CONFIG.WIDTH - 80;
+  const h = 10;
+  const frac = game.fuel / CONFIG.FUEL_MAX;
+
+  ctx.fillStyle = "#10140f";
+  ctx.fillRect(x - 2, y - 2, w + 4, h + 4);
+  ctx.fillStyle = "#2a3228";
+  ctx.fillRect(x, y, w, h);
+
+  if (frac > 0.45) ctx.fillStyle = COLORS.fuelOk;
+  else if (frac > 0.22) ctx.fillStyle = COLORS.fuelLow;
+  else ctx.fillStyle = COLORS.fuelEmpty;
+  ctx.fillRect(x, y, w * frac, h);
+
+  ctx.fillStyle = COLORS.text;
+  ctx.font = "11px Courier New, monospace";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("FUEL", 8, y + h / 2);
 }
 
 function drawCrashOverlay(ctx) {
@@ -820,7 +1083,8 @@ function drawCrashOverlay(ctx) {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = "bold 28px Courier New, monospace";
-  ctx.fillText("CRASHED", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 18);
+  const title = game.endReason === "fuel" ? "OUT OF FUEL" : "CRASHED";
+  ctx.fillText(title, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 18);
   ctx.font = "16px Courier New, monospace";
   ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 18);
 }
@@ -830,18 +1094,21 @@ function drawDebug(ctx) {
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
   ctx.font = "12px Courier New, monospace";
-  ctx.fillText("FPS " + game.fps, 8, 50);
-  ctx.fillText("SEED " + game.seed, 8, 66);
+  ctx.fillText("FPS " + game.fps, 8, 66);
+  ctx.fillText("SEED " + game.seed, 8, 82);
 }
 
 function draw(ctx) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   drawRiver(ctx);
+  drawBridge(ctx);
+  drawDepots(ctx);
   drawEnemies(ctx);
   drawShots(ctx);
   drawPlayer(ctx);
   if (game.state === "crashed") drawCrashOverlay(ctx);
   drawHud(ctx);
+  drawFuelGauge(ctx);
   if (game.debug) drawDebug(ctx);
 }
 
