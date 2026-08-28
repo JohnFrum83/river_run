@@ -6,19 +6,21 @@
 
    File structure
    --------------
-   1. CONFIG        Tuning values (speeds, river, shots, enemies, fuel, bridges).
+   1. CONFIG        Tuning values (speeds, river, shots, enemies, fuel, lives).
    2. Seeded RNG    Deterministic random numbers from a seed.
-   3. Input         Keyboard state (arrows + WASD + Space).
-   4. River         Waypoints, interpolation, collision tests.
-   5. Player        Position, movement, drawing.
-   6. Shots         Player projectiles (max two on screen).
-   7. Enemies       Boats, helicopters, planes. Spawn in water only.
-   8. Depots        Fuel barges: fly over to refill, or shoot for points.
-   9. Bridges       One per section; shoot to clear and advance.
-  10. Game state    Start, crash, restart, score, fuel, section.
-  11. Update        Move everything each frame.
-  12. Draw          River, units, HUD, overlays.
-  13. Loop / boot   requestAnimationFrame, resize, startup.
+   3. Audio         Web Audio beeps. Starts after the first keypress.
+   4. Input         Keyboard state (arrows + WASD + Space). P pause, M mute.
+   5. River         Waypoints, interpolation, collision tests.
+   6. Player        Position, movement, drawing.
+   7. Shots         Player projectiles (max two on screen).
+   8. Explosions    Short expanding rings.
+   9. Enemies       Boats, helicopters, planes. Spawn in water only.
+  10. Depots        Fuel tanks: fly over to refill, or shoot for points.
+  11. Bridges       One per section; shoot to clear and advance.
+  12. Game state    Title, play, pause, lives, game over.
+  13. Update        Move everything each frame.
+  14. Draw          River, units, HUD, overlays.
+  15. Loop / boot   requestAnimationFrame, resize, startup.
 
    Where to tweak feel
    -------------------
@@ -64,6 +66,7 @@ const CONFIG = {
   SHOT_SPEED: 480,
   SHOT_W: 3,
   SHOT_H: 12,
+  FIRE_COOLDOWN: 0.14,
 
   // Enemies
   MAX_ENEMIES: 6,
@@ -78,16 +81,22 @@ const CONFIG = {
 
   // Fuel
   FUEL_MAX: 100,
-  FUEL_DRAIN: 5.5,
-  FUEL_DRAIN_FAST: 8.5,
+  FUEL_DRAIN: 2.1,
+  FUEL_DRAIN_FAST: 3.2,
   FUEL_REFILL: 42,
 
   // Sections / bridges
   SECTION_LENGTH: 1400,
   BRIDGE_HEIGHT: 22,
-  DEPOT_EVERY: 640,
-  DEPOT_W: 30,
-  DEPOT_H: 16,
+  DEPOT_EVERY: 420,
+  DEPOT_W: 36,
+  DEPOT_H: 28,
+
+  // Lives / polish
+  LIVES: 3,
+  DIE_TIME: 0.55,
+  INVULN_TIME: 1.4,
+  BLAST_LIFE: 0.38,
 
   // Drawing
   WATER_STRIPE: 10,
@@ -196,6 +205,68 @@ function isBridgeZoneIndex(index) {
 }
 
 // -----------------------------------------------------------------------------
+// 3. Audio  (silent until the first keypress)
+// -----------------------------------------------------------------------------
+
+const audio = {
+  ctx: null,
+  unlocked: false,
+  muted: false,
+  refuelWait: 0,
+  lowWait: 0,
+};
+
+function canPlaySound() {
+  return audio.unlocked && !audio.muted && audio.ctx;
+}
+
+function unlockAudio() {
+  if (audio.unlocked) return;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audio.ctx = new AC();
+  if (audio.ctx.state === "suspended") audio.ctx.resume();
+  audio.unlocked = true;
+}
+
+function playTone(freq, dur, type, vol, slide) {
+  if (!canPlaySound()) return;
+  const ctx = audio.ctx;
+  const t = ctx.currentTime;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  if (slide) osc.frequency.exponentialRampToValueAtTime(slide, t + dur);
+  gain.gain.setValueAtTime(vol, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(t);
+  osc.stop(t + dur + 0.02);
+}
+
+function soundShoot() {
+  playTone(920, 0.07, "square", 0.05, 420);
+}
+
+function soundPop() {
+  playTone(220, 0.16, "sawtooth", 0.07, 70);
+}
+
+function soundBoom() {
+  playTone(160, 0.32, "sawtooth", 0.11, 36);
+}
+
+function soundRefuel() {
+  playTone(520, 0.06, "triangle", 0.04, 760);
+}
+
+function soundLowFuel() {
+  playTone(196, 0.18, "square", 0.06);
+}
+
+// -----------------------------------------------------------------------------
 // 3. Input
 // -----------------------------------------------------------------------------
 
@@ -204,6 +275,7 @@ const keys = {
   right: false,
   up: false,
   down: false,
+  fire: false,
 };
 
 function isSteerLeft(key) {
@@ -228,6 +300,8 @@ function isFire(key) {
 
 function bindInput() {
   window.addEventListener("keydown", function (event) {
+    unlockAudio();
+
     const block = [
       "ArrowUp",
       "ArrowDown",
@@ -235,26 +309,44 @@ function bindInput() {
       "ArrowRight",
       " ",
       "Spacebar",
+      "Enter",
     ];
     if (block.indexOf(event.key) !== -1) {
       event.preventDefault();
     }
 
-    if (isSteerLeft(event.key)) keys.left = true;
-    if (isSteerRight(event.key)) keys.right = true;
-    if (isSpeedUp(event.key)) keys.up = true;
-    if (isSlowDown(event.key)) keys.down = true;
+    if (event.key === "m" || event.key === "M") {
+      audio.muted = !audio.muted;
+      return;
+    }
 
-    if (isFire(event.key) && !event.repeat) {
-      tryFire();
+    if (event.key === "p" || event.key === "P") {
+      if (game.state === "playing") game.state = "paused";
+      else if (game.state === "paused") game.state = "playing";
+      return;
+    }
+
+    if (event.key === "Enter" && !event.repeat) {
+      if (game.state === "title" || game.state === "gameover") {
+        startRun(true);
+      }
+      return;
     }
 
     if (event.key === "f" || event.key === "F") {
       game.debug = !game.debug;
     }
 
-    if (event.key === "Enter" && game.state === "crashed") {
-      startRun(true);
+    if (game.state !== "playing") return;
+
+    if (isSteerLeft(event.key)) keys.left = true;
+    if (isSteerRight(event.key)) keys.right = true;
+    if (isSpeedUp(event.key)) keys.up = true;
+    if (isSlowDown(event.key)) keys.down = true;
+
+    if (isFire(event.key)) {
+      keys.fire = true;
+      if (!event.repeat) tryFire();
     }
   });
 
@@ -263,10 +355,16 @@ function bindInput() {
     if (isSteerRight(event.key)) keys.right = false;
     if (isSpeedUp(event.key)) keys.up = false;
     if (isSlowDown(event.key)) keys.down = false;
+    if (isFire(event.key)) keys.fire = false;
   });
 
   window.addEventListener("blur", function () {
-    keys.left = keys.right = keys.up = keys.down = false;
+    keys.left = keys.right = keys.up = keys.down = keys.fire = false;
+  });
+
+  window.addEventListener("click", function () {
+    canvas.focus();
+    unlockAudio();
   });
 }
 
@@ -471,6 +569,8 @@ function playerWorldY() {
 }
 
 function drawPlayer(ctx) {
+  if (game.state === "dying") return;
+  if (game.invuln > 0 && Math.floor(game.time * 10) % 2 === 0) return;
   const x = player.x;
   const y = CONFIG.PLAYER_SCREEN_Y;
   const tilt = ((keys.left ? -1 : 0) + (keys.right ? 1 : 0)) * 3;
@@ -522,13 +622,23 @@ function clearShots() {
   shots.length = 0;
 }
 
+let fireWait = 0;
+
 function tryFire() {
   if (game.state !== "playing") return;
   if (shots.length >= CONFIG.MAX_SHOTS) return;
+  if (fireWait > 0) return;
   shots.push({
     x: player.x,
     worldY: playerWorldY() + 22,
   });
+  fireWait = CONFIG.FIRE_COOLDOWN;
+  soundShoot();
+}
+
+function updateFire(dt) {
+  if (fireWait > 0) fireWait -= dt;
+  if (keys.fire) tryFire();
 }
 
 function updateShots(dt) {
@@ -547,6 +657,51 @@ function drawShots(ctx) {
     const shot = shots[i];
     const y = worldToScreenY(shot.worldY);
     ctx.fillRect(shot.x - CONFIG.SHOT_W / 2, y - CONFIG.SHOT_H, CONFIG.SHOT_W, CONFIG.SHOT_H);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 8. Explosions
+// -----------------------------------------------------------------------------
+
+const blasts = [];
+
+function clearBlasts() {
+  blasts.length = 0;
+}
+
+function addBlast(x, worldY, big) {
+  blasts.push({
+    x: x,
+    worldY: worldY,
+    age: 0,
+    life: CONFIG.BLAST_LIFE * (big ? 1.35 : 1),
+    big: !!big,
+  });
+}
+
+function updateBlasts(dt) {
+  for (let i = blasts.length - 1; i >= 0; i -= 1) {
+    blasts[i].age += dt;
+    if (blasts[i].age >= blasts[i].life) blasts.splice(i, 1);
+  }
+}
+
+function drawBlasts(ctx) {
+  for (let i = 0; i < blasts.length; i += 1) {
+    const blast = blasts[i];
+    const t = blast.age / blast.life;
+    const y = worldToScreenY(blast.worldY);
+    const r = (blast.big ? 10 : 6) + t * (blast.big ? 42 : 26);
+    ctx.strokeStyle = t < 0.45 ? "#ffe8a0" : "#e07030";
+    ctx.lineWidth = blast.big ? 3 : 2;
+    ctx.beginPath();
+    ctx.arc(blast.x, y, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(blast.x, y, r * 0.55, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.lineWidth = 1;
   }
 }
 
@@ -656,7 +811,10 @@ function resolveHits() {
     if (Math.abs(shot.worldY - currentBridgeY()) < CONFIG.BRIDGE_HEIGHT / 2 + 8) {
       const slice = getSlice(currentBridgeY());
       if (shot.x > slice.left && shot.x < slice.right) {
+        const bridgeY = currentBridgeY();
         destroyBridge();
+        addBlast(shot.x, bridgeY, true);
+        soundPop();
         shots.splice(s, 1);
         continue;
       }
@@ -677,6 +835,8 @@ function resolveHits() {
         )
       ) {
         addScore(CONFIG.DEPOT_SCORE);
+        addBlast(depot.x, depot.worldY, false);
+        soundPop();
         depots.splice(d, 1);
         shots.splice(s, 1);
         used = true;
@@ -700,6 +860,8 @@ function resolveHits() {
         )
       ) {
         addScore(enemyScore(enemy.type));
+        addBlast(enemy.x, enemy.worldY, false);
+        soundPop();
         enemies.splice(e, 1);
         shots.splice(s, 1);
         break;
@@ -798,9 +960,14 @@ function clearDepots() {
 function spawnDepot() {
   game.depotIndex += 1;
   const rng = makeRng(mixSeed(game.seed, 700000 + game.depotIndex));
-  let worldY = game.cameraY + CONFIG.HEIGHT - 64;
-  if (Math.abs(worldY - currentBridgeY()) < 90) worldY += 120;
-  const x = pickWaterX(worldY, CONFIG.DEPOT_W / 2, rng);
+  const startY = game.cameraY + CONFIG.HEIGHT - 80;
+  let x = null;
+  let worldY = startY;
+  for (let n = 0; n < 12 && x === null; n += 1) {
+    worldY = startY + n * 24;
+    if (Math.abs(worldY - currentBridgeY()) < 90) continue;
+    x = pickWaterX(worldY, CONFIG.DEPOT_W / 2, rng);
+  }
   if (x === null) return;
   depots.push({
     x: x,
@@ -832,6 +999,10 @@ function updateDepots(dt) {
       )
     ) {
       game.fuel = Math.min(CONFIG.FUEL_MAX, game.fuel + CONFIG.FUEL_REFILL * dt);
+      if (audio.refuelWait <= 0 && game.fuel < CONFIG.FUEL_MAX) {
+        soundRefuel();
+        audio.refuelWait = 0.12;
+      }
     }
     if (worldToScreenY(depot.worldY) > CONFIG.HEIGHT + 40) {
       depots.splice(i, 1);
@@ -840,12 +1011,24 @@ function updateDepots(dt) {
 }
 
 function drawDepot(ctx, x, y) {
-  ctx.fillStyle = COLORS.depot;
-  ctx.fillRect(x - 15, y - 7, 30, 14);
-  ctx.fillStyle = COLORS.depotDrum;
-  ctx.fillRect(x - 6, y - 10, 12, 16);
-  ctx.fillStyle = COLORS.playerBody;
-  ctx.fillRect(x - 2, y - 12, 4, 3);
+  ctx.fillStyle = "#3a2a10";
+  ctx.fillRect(x - 16, y - 12, 32, 26);
+
+  ctx.fillStyle = "#f0c040";
+  ctx.fillRect(x - 14, y - 10, 28, 22);
+
+  ctx.fillStyle = "#2a2418";
+  ctx.fillRect(x - 14, y - 2, 28, 6);
+
+  ctx.fillStyle = "#d8a028";
+  ctx.fillRect(x + 6, y - 16, 8, 8);
+  ctx.fillRect(x + 10, y - 18, 8, 4);
+
+  ctx.fillStyle = "#3a2a10";
+  ctx.font = "bold 9px Courier New, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("FUEL", x, y + 2);
 }
 
 function drawDepots(ctx) {
@@ -902,7 +1085,7 @@ function drawBridge(ctx) {
 // -----------------------------------------------------------------------------
 
 const game = {
-  state: "playing",
+  state: "title",
   seed: 1,
   cameraY: 0,
   time: 0,
@@ -910,6 +1093,9 @@ const game = {
   highScore: 0,
   fuel: 100,
   section: 1,
+  lives: 3,
+  invuln: 0,
+  dyingTimer: 0,
   endReason: "crashed",
   lastSpawnAt: 0,
   spawnIndex: 0,
@@ -936,6 +1122,7 @@ function startRun(freshSeed) {
   clearShots();
   clearEnemies();
   clearDepots();
+  clearBlasts();
   game.state = "playing";
   game.endReason = "crashed";
   game.cameraY = 0;
@@ -943,17 +1130,51 @@ function startRun(freshSeed) {
   game.score = 0;
   game.fuel = CONFIG.FUEL_MAX;
   game.section = 1;
+  game.lives = CONFIG.LIVES;
+  game.invuln = CONFIG.INVULN_TIME;
+  game.dyingTimer = 0;
   game.lastSpawnAt = -CONFIG.SPAWN_EVERY + 80;
   game.spawnIndex = 0;
-  game.lastDepotAt = -240;
+  game.lastDepotAt = 0;
   game.depotIndex = 0;
+  fireWait = 0;
+  audio.refuelWait = 0;
+  audio.lowWait = 0;
+  keys.left = keys.right = keys.up = keys.down = keys.fire = false;
   resetPlayer();
+  spawnDepot();
 }
 
-function crash(reason) {
-  game.state = "crashed";
+function sectionStartCamera() {
+  return (game.section - 1) * CONFIG.SECTION_LENGTH;
+}
+
+function respawnInSection() {
+  clearShots();
+  clearEnemies();
+  clearDepots();
+  game.cameraY = sectionStartCamera();
+  game.fuel = CONFIG.FUEL_MAX;
+  game.invuln = CONFIG.INVULN_TIME;
+  game.lastSpawnAt = game.cameraY;
+  game.lastDepotAt = game.cameraY;
+  fireWait = 0;
+  keys.left = keys.right = keys.up = keys.down = keys.fire = false;
+  resetPlayer();
+  spawnDepot();
+  game.state = "playing";
+}
+
+function loseLife(reason) {
+  if (game.state !== "playing") return;
+  if (game.invuln > 0) return;
+  addBlast(player.x, playerWorldY(), true);
+  soundBoom();
+  game.lives -= 1;
   game.endReason = reason || "crashed";
-  keys.left = keys.right = keys.up = keys.down = false;
+  game.state = "dying";
+  game.dyingTimer = CONFIG.DIE_TIME;
+  keys.left = keys.right = keys.up = keys.down = keys.fire = false;
 }
 
 // -----------------------------------------------------------------------------
@@ -963,19 +1184,46 @@ function crash(reason) {
 function updateFuel(dt) {
   const drain = keys.up && !keys.down ? CONFIG.FUEL_DRAIN_FAST : CONFIG.FUEL_DRAIN;
   game.fuel -= drain * dt;
+  if (game.fuel < CONFIG.FUEL_MAX * 0.22 && game.fuel > 0) {
+    audio.lowWait -= dt;
+    if (audio.lowWait <= 0) {
+      soundLowFuel();
+      audio.lowWait = 1.05;
+    }
+  }
   if (game.fuel <= 0) {
     game.fuel = 0;
-    crash("fuel");
+    loseLife("fuel");
   }
 }
 
 function update(dt) {
-  if (game.state !== "playing") return;
-
   game.time += dt;
+  updateBlasts(dt);
+  if (audio.refuelWait > 0) audio.refuelWait -= dt;
+
+  if (game.state === "title") {
+    game.cameraY += 40 * dt;
+    return;
+  }
+
+  if (game.state === "paused" || game.state === "gameover") return;
+
+  if (game.state === "dying") {
+    game.dyingTimer -= dt;
+    if (game.dyingTimer <= 0) {
+      if (game.lives <= 0) game.state = "gameover";
+      else respawnInSection();
+    }
+    return;
+  }
+
+  if (game.invuln > 0) game.invuln -= dt;
+
   game.cameraY += currentScrollSpeed() * dt;
   movePlayer(dt);
   updateShots(dt);
+  updateFire(dt);
   updateEnemies(dt);
   updateDepots(dt);
   resolveHits();
@@ -983,8 +1231,8 @@ function update(dt) {
 
   if (game.state !== "playing") return;
 
-  if (playerHitsLand() || playerHitsEnemy() || playerHitsBridge()) {
-    crash("crashed");
+  if (game.invuln <= 0 && (playerHitsLand() || playerHitsEnemy() || playerHitsBridge())) {
+    loseLife("crashed");
   }
 
   pruneWaypoints();
@@ -1041,6 +1289,8 @@ function drawRiver(ctx) {
 }
 
 function drawHud(ctx) {
+  if (game.state === "title" || game.state === "gameover") return;
+
   ctx.fillStyle = COLORS.text;
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
@@ -1049,44 +1299,114 @@ function drawHud(ctx) {
   ctx.font = "14px Courier New, monospace";
   ctx.fillText("HI " + game.highScore, 8, 28);
   ctx.fillText("SECTION " + game.section, 8, 46);
+
+  for (let i = 0; i < game.lives; i += 1) {
+    const lx = CONFIG.WIDTH - 18 - i * 22;
+    const ly = 22;
+    ctx.fillStyle = COLORS.playerBody;
+    ctx.beginPath();
+    ctx.moveTo(lx, ly - 8);
+    ctx.lineTo(lx + 5, ly + 6);
+    ctx.lineTo(lx - 5, ly + 6);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  if (audio.muted) {
+    ctx.fillStyle = COLORS.fuelEmpty;
+    ctx.textAlign = "right";
+    ctx.fillText("MUTED", CONFIG.WIDTH - 8, 46);
+  }
 }
 
 function drawFuelGauge(ctx) {
-  const x = 40;
-  const y = CONFIG.HEIGHT - 22;
-  const w = CONFIG.WIDTH - 80;
-  const h = 10;
+  if (game.state === "title" || game.state === "gameover") return;
+  const x = 56;
+  const y = CONFIG.HEIGHT - 38;
+  const w = CONFIG.WIDTH - 72;
+  const h = 22;
   const frac = game.fuel / CONFIG.FUEL_MAX;
 
-  ctx.fillStyle = "#10140f";
-  ctx.fillRect(x - 2, y - 2, w + 4, h + 4);
+  ctx.fillStyle = "#1a1810";
+  ctx.fillRect(8, y - 6, CONFIG.WIDTH - 16, h + 12);
+  ctx.fillStyle = "#c8a030";
+  ctx.fillRect(12, y - 2, 36, h + 4);
+  ctx.fillStyle = "#2a2418";
+  ctx.fillRect(16, y + 4, 28, 6);
+  ctx.fillStyle = "#f0c040";
+  ctx.fillRect(40, y - 8, 8, 8);
+
   ctx.fillStyle = "#2a3228";
   ctx.fillRect(x, y, w, h);
 
   if (frac > 0.45) ctx.fillStyle = COLORS.fuelOk;
   else if (frac > 0.22) ctx.fillStyle = COLORS.fuelLow;
   else ctx.fillStyle = COLORS.fuelEmpty;
-  ctx.fillRect(x, y, w * frac, h);
+  ctx.fillRect(x, y, Math.max(0, w * frac), h);
+
+  ctx.strokeStyle = "#e8d48a";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, w, h);
+  ctx.lineWidth = 1;
 
   ctx.fillStyle = COLORS.text;
-  ctx.font = "11px Courier New, monospace";
+  ctx.font = "bold 12px Courier New, monospace";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText("FUEL", 8, y + h / 2);
+  ctx.fillText("FUEL", 14, y + h / 2);
 }
 
-function drawCrashOverlay(ctx) {
+function drawTitle(ctx) {
   ctx.fillStyle = COLORS.overlay;
   ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
 
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 42px Courier New, monospace";
+  ctx.fillText("DELTA RUN", CONFIG.WIDTH / 2, 210);
+
+  ctx.fillStyle = COLORS.text;
+  ctx.font = "16px Courier New, monospace";
+  ctx.fillText("press Enter to start", CONFIG.WIDTH / 2, 268);
+
+  ctx.font = "13px Courier New, monospace";
+  const lines = [
+    "arrows / WASD   steer",
+    "up / down       throttle",
+    "space           fire",
+    "P pause    M mute",
+  ];
+  for (let i = 0; i < lines.length; i += 1) {
+    ctx.fillText(lines[i], CONFIG.WIDTH / 2, 360 + i * 22);
+  }
+}
+
+function drawPause(ctx) {
+  ctx.fillStyle = COLORS.overlay;
+  ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
   ctx.fillStyle = COLORS.text;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = "bold 28px Courier New, monospace";
-  const title = game.endReason === "fuel" ? "OUT OF FUEL" : "CRASHED";
-  ctx.fillText(title, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 18);
+  ctx.fillText("PAUSED", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 10);
   ctx.font = "16px Courier New, monospace";
-  ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 18);
+  ctx.fillText("press P to continue", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 24);
+}
+
+function drawGameOver(ctx) {
+  ctx.fillStyle = COLORS.overlay;
+  ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+  ctx.fillStyle = COLORS.text;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 32px Courier New, monospace";
+  ctx.fillText("GAME OVER", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 50);
+  ctx.font = "18px Courier New, monospace";
+  ctx.fillText("SCORE " + game.score, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 4);
+  ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 24);
+  ctx.font = "16px Courier New, monospace";
+  ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 64);
 }
 
 function drawDebug(ctx) {
@@ -1101,12 +1421,20 @@ function drawDebug(ctx) {
 function draw(ctx) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   drawRiver(ctx);
-  drawBridge(ctx);
-  drawDepots(ctx);
-  drawEnemies(ctx);
-  drawShots(ctx);
-  drawPlayer(ctx);
-  if (game.state === "crashed") drawCrashOverlay(ctx);
+
+  if (game.state !== "title") {
+    drawBridge(ctx);
+    drawDepots(ctx);
+    drawEnemies(ctx);
+    drawShots(ctx);
+    drawPlayer(ctx);
+    drawBlasts(ctx);
+  }
+
+  if (game.state === "title") drawTitle(ctx);
+  if (game.state === "paused") drawPause(ctx);
+  if (game.state === "gameover") drawGameOver(ctx);
+
   drawHud(ctx);
   drawFuelGauge(ctx);
   if (game.debug) drawDebug(ctx);
@@ -1145,7 +1473,7 @@ function boot() {
   window.addEventListener("resize", fitCanvasToWindow);
   fitCanvasToWindow();
   game.seed = newSeed();
-  startRun(false);
+  game.state = "title";
   canvas.focus();
   requestAnimationFrame(loop);
 }

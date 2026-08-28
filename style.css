@@ -10,6 +10,8 @@ body {
   height: 100%;
   background: #070908;
   overflow: hidden;
+  overscroll-behavior: none;
+  user-select: none;
   font-family: "Courier New", Courier, monospace;
 }
 
