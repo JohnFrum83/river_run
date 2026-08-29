@@ -9,7 +9,7 @@
    1. CONFIG        Tuning values (speeds, river, shots, enemies, fuel, lives).
    2. Seeded RNG    Deterministic random numbers from a seed.
    3. Audio         Web Audio SFX + MP3 music player. First key starts audio.
-   4. Input         Keyboard + touch (hold to fire, drag to steer on iPhone).
+   4. Input         Keyboard + two-thumb touch (steer / fire split on mobile).
    5. River         Waypoints, interpolation, collision tests.
    6. Player        Position, movement, drawing.
    7. Shots         Player projectiles. Hold Space for a stream.
@@ -116,17 +116,22 @@ const CONFIG = {
   INVULN_TIME: 1.4,
   BLAST_LIFE: 0.38,
 
-  // Music. MP3 files in Music/. M on/off, [ prev, ] next. First key starts playback.
+  // Music. MP3 files in Music/. M on/off. First key starts playback.
   MUSIC_TRACKS: [
     "Music/River Rush.mp3",
     "Music/River Rush 3.mp3",
   ],
   MUSIC_VOL: 0.35,
 
-  // Touch. Finger X follow speed multiplier on mobile.
-  TOUCH_FOLLOW: 1.0,
+  // Touch. Two-thumb mobile controls.
+  TOUCH_GAIN: 1.5,
+  TOUCH_MAX_SPEED_MULT: 1.8,
+  TOUCH_THROTTLE_DEADZONE: 26,
+  PAD_H: 180,
+  STEER_KEY: "deltaRunSteerRight",
 
   // Drawing
+  TITLE_PROMPT_DELAY: 3,
   WATER_STRIPE: 10,
   SCENERY_SPACING: 190,
   SCENERY_CHANCE: 0.58,
@@ -371,16 +376,6 @@ function toggleMusic() {
   syncFileMusic();
 }
 
-function musicNext() {
-  if (!CONFIG.MUSIC_TRACKS.length) return;
-  loadMusicTrack(music.trackIndex + 1, music.on);
-}
-
-function musicPrev() {
-  if (!CONFIG.MUSIC_TRACKS.length) return;
-  loadMusicTrack(music.trackIndex - 1, music.on);
-}
-
 function playTone(freq, dur, type, vol, slide, delay) {
   if (!canPlaySound()) return;
   const ctx = audio.ctx;
@@ -442,88 +437,281 @@ const keys = {
 
 const isTouchDevice = window.matchMedia("(hover: none) and (pointer: coarse)").matches;
 
-const touch = {
-  active: false,
-  targetX: CONFIG.WIDTH / 2,
-  id: null,
+const touchUi = {
+  active: isTouchDevice,
+  steerRight: true,
 };
 
-function canvasXFromTouch(touchPoint) {
-  const el = document.getElementById("game");
-  const rect = el.getBoundingClientRect();
-  const localX = touchPoint.clientX - rect.left;
-  const gameX = (localX / rect.width) * CONFIG.WIDTH;
-  return clamp(gameX, 8, CONFIG.WIDTH - 8);
+const touchLayout = {
+  scale: 1,
+  deckVisible: false,
+};
+
+const touchRoles = new Map();
+
+const steer = {
+  active: false,
+  pending: 0,
+};
+
+const padUi = {
+  fireFlash: 0,
+};
+
+function loadTouchPrefs() {
+  try {
+    const v = localStorage.getItem(CONFIG.STEER_KEY);
+    if (v === "0") touchUi.steerRight = false;
+    else if (v === "1") touchUi.steerRight = true;
+  } catch (_e) {
+    /* ignore */
+  }
+}
+
+function saveTouchPrefs() {
+  try {
+    localStorage.setItem(CONFIG.STEER_KEY, touchUi.steerRight ? "1" : "0");
+  } catch (_e) {
+    /* ignore */
+  }
+}
+
+function isSteerSide(clientX) {
+  const vw = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+  const onRight = clientX >= vw / 2;
+  return touchUi.steerRight ? onRight : !onRight;
+}
+
+function gamePointFromClient(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const localX = clientX - rect.left;
+  const localY = clientY - rect.top;
+  return {
+    x: (localX / rect.width) * CONFIG.WIDTH,
+    y: (localY / rect.height) * CONFIG.HEIGHT,
+  };
+}
+
+const hudButtons = {
+  pause: { x: CONFIG.WIDTH - 60, y: 6, w: 52, h: 52 },
+  music: { x: 6, y: 88, w: 52, h: 52 },
+};
+
+function hitHudButton(clientX, clientY) {
+  if (!touchUi.active) return null;
+  const p = gamePointFromClient(clientX, clientY);
+  if (
+    p.x >= hudButtons.pause.x &&
+    p.x <= hudButtons.pause.x + hudButtons.pause.w &&
+    p.y >= hudButtons.pause.y &&
+    p.y <= hudButtons.pause.y + hudButtons.pause.h
+  ) {
+    return "pause";
+  }
+  if (
+    p.x >= hudButtons.music.x &&
+    p.x <= hudButtons.music.x + hudButtons.music.w &&
+    p.y >= hudButtons.music.y &&
+    p.y <= hudButtons.music.y + hudButtons.music.h
+  ) {
+    return "music";
+  }
+  return null;
+}
+
+const swapSidesBtn = { x: CONFIG.WIDTH / 2 - 90, y: 430, w: 180, h: 36 };
+
+function hitSwapSides(clientX, clientY) {
+  if (!touchUi.active || game.state !== "title") return false;
+  const p = gamePointFromClient(clientX, clientY);
+  return (
+    p.x >= swapSidesBtn.x &&
+    p.x <= swapSidesBtn.x + swapSidesBtn.w &&
+    p.y >= swapSidesBtn.y &&
+    p.y <= swapSidesBtn.y + swapSidesBtn.h
+  );
+}
+
+function syncTouchActionKeys() {
+  if (!touchUi.active) return;
+  let fire = false;
+  let up = false;
+  let down = false;
+  let steerActive = false;
+
+  touchRoles.forEach(function (meta) {
+    if (meta.role === "fire") fire = true;
+    if (meta.role === "steer") {
+      steerActive = true;
+      if (meta.throttle > 0) up = true;
+      if (meta.throttle < 0) down = true;
+    }
+  });
+
+  keys.fire = fire;
+  keys.up = up;
+  keys.down = down;
+  steer.active = steerActive;
 }
 
 function clearTouchInput() {
-  touch.active = false;
-  touch.id = null;
+  touchRoles.clear();
+  steer.active = false;
+  steer.pending = 0;
+  if (touchUi.active) {
+    keys.fire = false;
+    keys.up = false;
+    keys.down = false;
+  }
+}
+
+function swallowActiveTouches() {
+  touchRoles.forEach(function (meta) {
+    meta.role = "swallow";
+    meta.throttle = 0;
+  });
+  steer.pending = 0;
   keys.fire = false;
+  keys.up = false;
+  keys.down = false;
+  steer.active = false;
+}
+
+function handleHudTap(name) {
+  if (name === "pause") {
+    if (game.state === "playing") game.state = "paused";
+    else if (game.state === "paused") game.state = "playing";
+    return;
+  }
+  if (name === "music") toggleMusic();
 }
 
 function bindTouchControls() {
-  const el = document.getElementById("game");
+  const frame = document.getElementById("frame");
   const opts = { passive: false };
 
-  el.addEventListener(
-    "touchstart",
-    function (event) {
-      event.preventDefault();
-      unlockAudio();
+  function ensureTouchUi() {
+    if (!touchUi.active) {
+      touchUi.active = true;
+      loadTouchPrefs();
+      fitLayout();
+    }
+  }
+
+  function onTouchStart(event) {
+    ensureTouchUi();
+    unlockAudio();
+    event.preventDefault();
+
+    for (let i = 0; i < event.changedTouches.length; i += 1) {
+      const t = event.changedTouches[i];
+      if (touchRoles.has(t.identifier)) continue;
+
+      const hud = hitHudButton(t.clientX, t.clientY);
+      if (hud) {
+        touchRoles.set(t.identifier, { role: "ui", lastX: t.clientX, lastY: t.clientY, anchorY: t.clientY, throttle: 0 });
+        handleHudTap(hud);
+        continue;
+      }
+
+      if (hitSwapSides(t.clientX, t.clientY)) {
+        touchUi.steerRight = !touchUi.steerRight;
+        saveTouchPrefs();
+        touchRoles.set(t.identifier, { role: "ui", lastX: t.clientX, lastY: t.clientY, anchorY: t.clientY, throttle: 0 });
+        continue;
+      }
 
       if (game.state === "title" || game.state === "gameover" || game.state === "won") {
         startRun(true);
-        return;
+        touchRoles.set(t.identifier, { role: "swallow", lastX: t.clientX, lastY: t.clientY, anchorY: t.clientY, throttle: 0 });
+        continue;
       }
 
       if (game.state === "paused") {
         game.state = "playing";
-        return;
+        touchRoles.set(t.identifier, { role: "swallow", lastX: t.clientX, lastY: t.clientY, anchorY: t.clientY, throttle: 0 });
+        continue;
       }
 
-      if (game.state !== "playing") return;
-      if (touch.id !== null) return;
+      if (game.state !== "playing") continue;
 
-      const t = event.changedTouches[0];
-      touch.id = t.identifier;
-      touch.active = true;
-      touch.targetX = canvasXFromTouch(t);
-      keys.fire = true;
-      tryFire();
-    },
-    opts
-  );
-
-  el.addEventListener(
-    "touchmove",
-    function (event) {
-      if (!touch.active) return;
-      event.preventDefault();
-      for (let i = 0; i < event.changedTouches.length; i += 1) {
-        const t = event.changedTouches[i];
-        if (t.identifier === touch.id) {
-          touch.targetX = canvasXFromTouch(t);
-          break;
-        }
-      }
-    },
-    opts
-  );
-
-  function endTouch(event) {
-    for (let i = 0; i < event.changedTouches.length; i += 1) {
-      const t = event.changedTouches[i];
-      if (t.identifier === touch.id) {
-        event.preventDefault();
-        clearTouchInput();
-        return;
+      if (isSteerSide(t.clientX)) {
+        touchRoles.set(t.identifier, {
+          role: "steer",
+          lastX: t.clientX,
+          lastY: t.clientY,
+          anchorY: t.clientY,
+          throttle: 0,
+        });
+      } else {
+        touchRoles.set(t.identifier, {
+          role: "fire",
+          lastX: t.clientX,
+          lastY: t.clientY,
+          anchorY: t.clientY,
+          throttle: 0,
+        });
+        tryFire();
       }
     }
+
+    syncTouchActionKeys();
   }
 
-  el.addEventListener("touchend", endTouch, opts);
-  el.addEventListener("touchcancel", endTouch, opts);
+  function onTouchMove(event) {
+    if (!touchRoles.size) return;
+    event.preventDefault();
+
+    const scale = touchLayout.scale || 1;
+    const dead = CONFIG.TOUCH_THROTTLE_DEADZONE;
+
+    for (let i = 0; i < event.changedTouches.length; i += 1) {
+      const t = event.changedTouches[i];
+      const meta = touchRoles.get(t.identifier);
+      if (!meta || meta.role !== "steer") continue;
+
+      const dxCss = t.clientX - meta.lastX;
+      steer.pending += (dxCss / scale) * CONFIG.TOUCH_GAIN;
+      meta.lastX = t.clientX;
+      meta.lastY = t.clientY;
+
+      const dyFromAnchor = t.clientY - meta.anchorY;
+      if (dyFromAnchor < -dead) {
+        meta.throttle = 1;
+        meta.anchorY = t.clientY + dead;
+      } else if (dyFromAnchor > dead) {
+        meta.throttle = -1;
+        meta.anchorY = t.clientY - dead;
+      } else {
+        meta.throttle = 0;
+      }
+    }
+
+    syncTouchActionKeys();
+  }
+
+  function onTouchEnd(event) {
+    for (let i = 0; i < event.changedTouches.length; i += 1) {
+      const t = event.changedTouches[i];
+      if (touchRoles.has(t.identifier)) {
+        event.preventDefault();
+        touchRoles.delete(t.identifier);
+      }
+    }
+    syncTouchActionKeys();
+  }
+
+  frame.addEventListener("touchstart", onTouchStart, opts);
+  frame.addEventListener("touchmove", onTouchMove, opts);
+  frame.addEventListener("touchend", onTouchEnd, opts);
+  frame.addEventListener("touchcancel", onTouchEnd, opts);
+
+  frame.addEventListener("gesturestart", function (event) {
+    event.preventDefault();
+  });
+  frame.addEventListener("dblclick", function (event) {
+    event.preventDefault();
+  });
 }
 
 function isSteerLeft(key) {
@@ -565,16 +753,6 @@ function bindInput() {
 
     if (event.key === "m" || event.key === "M") {
       toggleMusic();
-      return;
-    }
-
-    if (event.key === "[") {
-      musicPrev();
-      return;
-    }
-
-    if (event.key === "]") {
-      musicNext();
       return;
     }
 
@@ -802,29 +980,42 @@ function pruneWaypoints() {
 
 const player = {
   x: CONFIG.WIDTH / 2,
+  prevX: CONFIG.WIDTH / 2,
+  vx: 0,
 };
 
 function resetPlayer() {
   const spawnWorldY = screenToWorldY(CONFIG.PLAYER_SCREEN_Y);
   const slice = getSlice(Math.max(spawnWorldY, 0));
   player.x = (slice.left + slice.right) / 2;
+  player.prevX = player.x;
+  player.vx = 0;
+  steer.pending = 0;
 }
 
 function movePlayer(dt) {
-  if (touch.active) {
-    const dx = touch.targetX - player.x;
-    const step = CONFIG.PLAYER_SPEED * CONFIG.TOUCH_FOLLOW * dt;
-    if (Math.abs(dx) <= step) player.x = touch.targetX;
-    else player.x += Math.sign(dx) * step;
+  const prevX = player.x;
+
+  if (steer.active && steer.pending !== 0) {
+    const maxStep = CONFIG.PLAYER_SPEED * CONFIG.TOUCH_MAX_SPEED_MULT * dt;
+    const dx = steer.pending;
+    const step = Math.sign(dx) * Math.min(Math.abs(dx), maxStep);
+    player.x += step;
+    steer.pending -= step;
     player.x = clamp(player.x, 8, CONFIG.WIDTH - 8);
-    return;
+    if (player.x <= 8 || player.x >= CONFIG.WIDTH - 8) steer.pending = 0;
+  } else {
+    let dir = 0;
+    if (keys.left) dir -= 1;
+    if (keys.right) dir += 1;
+    player.x += dir * CONFIG.PLAYER_SPEED * dt;
+    player.x = clamp(player.x, 8, CONFIG.WIDTH - 8);
   }
 
-  let dir = 0;
-  if (keys.left) dir -= 1;
-  if (keys.right) dir += 1;
-  player.x += dir * CONFIG.PLAYER_SPEED * dt;
-  player.x = clamp(player.x, 8, CONFIG.WIDTH - 8);
+  const actualDx = player.x - prevX;
+  const targetVx = actualDx / Math.max(dt, 0.001);
+  player.vx = lerp(player.vx, targetVx, 0.35);
+  player.prevX = player.x;
 }
 
 function currentScrollSpeed() {
@@ -844,7 +1035,7 @@ function drawPlayer(ctx) {
   const x = player.x;
   const y = CONFIG.PLAYER_SCREEN_Y;
   let tilt = ((keys.left ? -1 : 0) + (keys.right ? 1 : 0)) * 3;
-  if (touch.active) tilt = clamp((touch.targetX - x) * 0.06, -4, 4);
+  if (touchUi.active && steer.active) tilt = clamp(player.vx * 0.015, -4, 4);
 
   ctx.fillStyle = COLORS.playerWing;
   ctx.fillRect(x - 22 + tilt, y + 4, 16, 6);
@@ -895,6 +1086,7 @@ function tryFire() {
   });
   fireWait = CONFIG.FIRE_COOLDOWN;
   soundShoot();
+  if (touchUi.active) padUi.fireFlash = 0.12;
 }
 
 function updateFire(dt) {
@@ -1671,7 +1863,7 @@ function startRun(freshSeed) {
   audio.refuelWait = 0;
   audio.lowWait = 0;
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
-  clearTouchInput();
+  swallowActiveTouches();
   resetPlayer();
   spawnDepot();
   placeBridgeArmor();
@@ -1693,7 +1885,7 @@ function respawnInSection() {
   game.lastDepotAt = game.cameraY;
   fireWait = 0;
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
-  clearTouchInput();
+  swallowActiveTouches();
   resetPlayer();
   spawnDepot();
   placeBridgeArmor();
@@ -1710,7 +1902,7 @@ function loseLife(reason) {
   game.state = "dying";
   game.dyingTimer = CONFIG.DIE_TIME;
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
-  clearTouchInput();
+  swallowActiveTouches();
 }
 
 // -----------------------------------------------------------------------------
@@ -1897,8 +2089,33 @@ function drawHud(ctx) {
   ctx.fillText("HI " + game.highScore, 8, 28);
   ctx.fillText("SECTION " + Math.min(game.section, CONFIG.SECTIONS_TO_WIN) + " / " + CONFIG.SECTIONS_TO_WIN, 8, 46);
 
+  if (touchUi.active) {
+    const pb = hudButtons.pause;
+    ctx.fillStyle = game.state === "paused" ? COLORS.playerBody : COLORS.bridgeRail;
+    ctx.fillRect(pb.x, pb.y, pb.w, pb.h);
+    ctx.strokeStyle = COLORS.text;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(pb.x + 0.5, pb.y + 0.5, pb.w - 1, pb.h - 1);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = "bold 11px Courier New, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(game.state === "paused" ? "▶" : "II", pb.x + pb.w / 2, pb.y + pb.h / 2);
+
+    const mb = hudButtons.music;
+    ctx.fillStyle = music.on ? COLORS.playerBody : COLORS.bridgeRail;
+    ctx.fillRect(mb.x, mb.y, mb.w, mb.h);
+    ctx.strokeStyle = COLORS.text;
+    ctx.strokeRect(mb.x + 0.5, mb.y + 0.5, mb.w - 1, mb.h - 1);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = "bold 11px Courier New, monospace";
+    ctx.fillText("M", mb.x + mb.w / 2, mb.y + mb.h / 2);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+  }
+
   for (let i = 0; i < game.lives; i += 1) {
-    const lx = CONFIG.WIDTH - 18 - i * 22;
+    const lx = CONFIG.WIDTH - (touchUi.active ? 82 : 18) - i * 22;
     const ly = 22;
     ctx.fillStyle = COLORS.playerBody;
     ctx.beginPath();
@@ -1914,9 +2131,7 @@ function drawHud(ctx) {
     ctx.textAlign = "right";
     ctx.textBaseline = "top";
     ctx.fillStyle = music.on ? COLORS.text : COLORS.fuelEmpty;
-    const label = music.on
-      ? "MUSIC ON  " + (music.trackIndex + 1) + "/" + CONFIG.MUSIC_TRACKS.length
-      : "MUSIC OFF";
+    const label = music.on ? "MUSIC ON" : "MUSIC OFF";
     ctx.fillText(label, CONFIG.WIDTH - 8, 64);
   }
 }
@@ -1986,6 +2201,16 @@ function drawFuelGauge(ctx) {
   }
 }
 
+function touchSteerLabel() {
+  const side = touchUi.steerRight ? "right" : "left";
+  return side + " side - drag to steer";
+}
+
+function touchFireLabel() {
+  const side = touchUi.steerRight ? "left" : "right";
+  return side + " side - hold to fire";
+}
+
 function drawTitle(ctx) {
   ctx.fillStyle = COLORS.overlay;
   ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
@@ -1998,19 +2223,19 @@ function drawTitle(ctx) {
 
   ctx.fillStyle = COLORS.text;
   ctx.font = "16px Courier New, monospace";
-  ctx.fillText(isTouchDevice ? "tap to start" : "press Enter to start", CONFIG.WIDTH / 2, 268);
-  ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, 298);
+  ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, 268);
   ctx.font = "12px Courier New, monospace";
   ctx.fillStyle = COLORS.playerBody;
-  ctx.fillText("v" + CONFIG.VERSION, CONFIG.WIDTH / 2, 322);
+  ctx.fillText("v" + CONFIG.VERSION, CONFIG.WIDTH / 2, 292);
 
   ctx.fillStyle = COLORS.text;
   ctx.font = "13px Courier New, monospace";
   const lines = isTouchDevice
     ? [
         "clear " + CONFIG.SECTIONS_TO_WIN + " sections to win",
-        "hold + drag to steer",
-        "hold to fire",
+        touchSteerLabel(),
+        "up / down on steer - throttle",
+        touchFireLabel(),
       ]
     : [
         "clear " + CONFIG.SECTIONS_TO_WIN + " sections to win",
@@ -2019,11 +2244,41 @@ function drawTitle(ctx) {
         "space           fire",
         "P pause",
         "M music on/off",
-        "[  previous song",
-        "]  next song",
       ];
   for (let i = 0; i < lines.length; i += 1) {
-    ctx.fillText(lines[i], CONFIG.WIDTH / 2, 350 + i * 22);
+    ctx.fillText(lines[i], CONFIG.WIDTH / 2, 320 + i * 22);
+  }
+
+  if (game.time >= CONFIG.TITLE_PROMPT_DELAY && Math.floor(game.time * 3) % 2 === 0) {
+    const startLabel = touchUi.active || isTouchDevice ? "TAP TO START" : "PRESS ENTER TO START";
+    ctx.fillStyle = "rgba(8, 10, 8, 0.45)";
+    ctx.fillRect(0, CONFIG.HEIGHT / 2 - 56, CONFIG.WIDTH, 112);
+    ctx.fillStyle = COLORS.playerBody;
+    ctx.font = "bold 34px Courier New, monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(startLabel, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2);
+    ctx.strokeStyle = COLORS.text;
+    ctx.lineWidth = 2;
+    ctx.strokeText(startLabel, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2);
+  }
+
+  if (touchUi.active) {
+    const b = swapSidesBtn;
+    ctx.fillStyle = COLORS.bridgeRail;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = COLORS.playerBody;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(b.x + 0.5, b.y + 0.5, b.w - 1, b.h - 1);
+    ctx.fillStyle = COLORS.text;
+    ctx.font = "bold 13px Courier New, monospace";
+    ctx.fillText("SWAP SIDES", CONFIG.WIDTH / 2, b.y + b.h / 2 + 1);
+
+    if (!touchLayout.deckVisible && window.innerWidth > window.innerHeight) {
+      ctx.fillStyle = COLORS.playerBody;
+      ctx.font = "12px Courier New, monospace";
+      ctx.fillText("landscape: use screen halves", CONFIG.WIDTH / 2, 520);
+    }
   }
 
   ctx.fillStyle = COLORS.playerBody;
@@ -2124,6 +2379,86 @@ function drawDebug(ctx) {
   ctx.fillText("SEED " + game.seed, 8, 82);
 }
 
+function padFireOnLeft() {
+  return touchUi.steerRight;
+}
+
+function drawPad(padCtx) {
+  if (!touchUi.active || !touchLayout.deckVisible) return;
+
+  const w = CONFIG.WIDTH;
+  const h = CONFIG.PAD_H;
+  const playing = game.state === "playing";
+  const dim = playing ? 1 : 0.55;
+
+  padCtx.setTransform(1, 0, 0, 1, 0, 0);
+  padCtx.globalAlpha = dim;
+  padCtx.imageSmoothingEnabled = false;
+
+  padCtx.fillStyle = "#0e1814";
+  padCtx.fillRect(0, 0, w, h);
+  padCtx.fillStyle = COLORS.bridgeRail;
+  padCtx.fillRect(0, 0, w, 3);
+
+  const mid = w / 2;
+  padCtx.fillStyle = "#1c2420";
+  padCtx.fillRect(mid - 1, 8, 2, h - 16);
+
+  const fireLeft = padFireOnLeft();
+  const fireCx = fireLeft ? w * 0.25 : w * 0.75;
+  const steerCx = fireLeft ? w * 0.75 : w * 0.25;
+  const fireHeld = keys.fire;
+  const steerHeld = steer.active;
+
+  padCtx.fillStyle = fireHeld ? COLORS.playerBody : COLORS.bridge;
+  padCtx.beginPath();
+  padCtx.arc(fireCx, h * 0.48, 52, 0, Math.PI * 2);
+  padCtx.fill();
+  padCtx.strokeStyle = fireHeld ? COLORS.text : COLORS.bridgeRail;
+  padCtx.lineWidth = 3;
+  padCtx.stroke();
+
+  padCtx.fillStyle = COLORS.text;
+  padCtx.font = "bold 16px Courier New, monospace";
+  padCtx.textAlign = "center";
+  padCtx.textBaseline = "middle";
+  padCtx.fillText("FIRE", fireCx, h * 0.48);
+
+  if (padUi.fireFlash > 0) {
+    padCtx.fillStyle = COLORS.shotGlow;
+    padCtx.fillRect(fireCx - 2, h * 0.48 - 70, 4, 14);
+  }
+
+  const railW = w * 0.38;
+  const railX = steerCx - railW / 2;
+  const railY = h * 0.58;
+  padCtx.fillStyle = COLORS.bridgeRail;
+  padCtx.fillRect(railX, railY, railW, 10);
+  padCtx.fillStyle = steerHeld ? COLORS.playerBody : COLORS.bridge;
+  padCtx.fillRect(railX + 4, railY + 2, railW - 8, 6);
+
+  const knobX = railX + 8 + ((player.x - 8) / (CONFIG.WIDTH - 16)) * (railW - 24);
+  padCtx.fillStyle = steerHeld ? COLORS.playerBody : COLORS.text;
+  padCtx.fillRect(knobX - 6, railY - 8, 12, 26);
+
+  padCtx.fillStyle = COLORS.text;
+  padCtx.font = "bold 14px Courier New, monospace";
+  padCtx.fillText("◀", railX - 14, railY + 5);
+  padCtx.fillText("▶", railX + railW + 14, railY + 5);
+
+  padCtx.font = "10px Courier New, monospace";
+  padCtx.fillStyle = keys.up ? COLORS.playerBody : COLORS.bridgeRail;
+  padCtx.fillText("▲ FAST", steerCx, h * 0.22);
+  padCtx.fillStyle = keys.down ? COLORS.playerBody : COLORS.bridgeRail;
+  padCtx.fillText("▼ SLOW", steerCx, h * 0.82);
+
+  padCtx.fillStyle = COLORS.text;
+  padCtx.font = "11px Courier New, monospace";
+  padCtx.fillText("STEER", steerCx, h * 0.38);
+
+  padCtx.globalAlpha = 1;
+}
+
 function draw(ctx) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   drawRiver(ctx);
@@ -2159,12 +2494,34 @@ const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
 ctx.imageSmoothingEnabled = false;
 
-function fitCanvasToWindow() {
+const padCanvas = document.getElementById("pad");
+const padCtx = padCanvas.getContext("2d");
+padCtx.imageSmoothingEnabled = false;
+
+function fitLayout() {
   const vw = window.visualViewport ? window.visualViewport.width : window.innerWidth;
   const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
-  const scale = Math.min(vw / CONFIG.WIDTH, vh / CONFIG.HEIGHT);
-  canvas.style.width = Math.floor(CONFIG.WIDTH * scale) + "px";
-  canvas.style.height = Math.floor(CONFIG.HEIGHT * scale) + "px";
+  const landscape = vh < vw;
+  const showDeck = touchUi.active && !landscape;
+
+  if (showDeck) {
+    const totalH = CONFIG.HEIGHT + CONFIG.PAD_H;
+    const scale = Math.min(vw / CONFIG.WIDTH, vh / totalH);
+    touchLayout.scale = scale;
+    touchLayout.deckVisible = true;
+    padCanvas.style.display = "block";
+    canvas.style.width = Math.floor(CONFIG.WIDTH * scale) + "px";
+    canvas.style.height = Math.floor(CONFIG.HEIGHT * scale) + "px";
+    padCanvas.style.width = Math.floor(CONFIG.WIDTH * scale) + "px";
+    padCanvas.style.height = Math.floor(CONFIG.PAD_H * scale) + "px";
+  } else {
+    const scale = Math.min(vw / CONFIG.WIDTH, vh / CONFIG.HEIGHT);
+    touchLayout.scale = scale;
+    touchLayout.deckVisible = false;
+    padCanvas.style.display = "none";
+    canvas.style.width = Math.floor(CONFIG.WIDTH * scale) + "px";
+    canvas.style.height = Math.floor(CONFIG.HEIGHT * scale) + "px";
+  }
 }
 
 let lastTime = 0;
@@ -2177,18 +2534,22 @@ function loop(timestamp) {
 
   update(dt);
   updateFps(dt);
+  if (padUi.fireFlash > 0) padUi.fireFlash -= dt;
   draw(ctx);
+  drawPad(padCtx);
   requestAnimationFrame(loop);
 }
 
 function boot() {
+  loadTouchPrefs();
   bindInput();
   bindTouchControls();
-  window.addEventListener("resize", fitCanvasToWindow);
+  window.addEventListener("resize", fitLayout);
+  window.addEventListener("orientationchange", fitLayout);
   if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", fitCanvasToWindow);
+    window.visualViewport.addEventListener("resize", fitLayout);
   }
-  fitCanvasToWindow();
+  fitLayout();
   game.seed = newSeed();
   game.state = "title";
   loadHighScore();
