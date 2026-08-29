@@ -9,7 +9,7 @@
    1. CONFIG        Tuning values (speeds, river, shots, enemies, fuel, lives).
    2. Seeded RNG    Deterministic random numbers from a seed.
    3. Audio         Web Audio SFX + MP3 music player. First key starts audio.
-   4. Input         Keyboard state (arrows + WASD + Space). P pause, M mute.
+   4. Input         Keyboard + touch (hold to fire, drag to steer on iPhone).
    5. River         Waypoints, interpolation, collision tests.
    6. Player        Position, movement, drawing.
    7. Shots         Player projectiles. Hold Space for a stream.
@@ -30,6 +30,7 @@
    ============================================================================= */
 
 const CONFIG = {
+  VERSION: "1.0.0",
   WIDTH: 480,
   HEIGHT: 720,
 
@@ -97,9 +98,11 @@ const CONFIG = {
   BRIDGE_HEIGHT: 22,
   BRIDGE_PINCH: 0.40,
   BRIDGE_PINCH_DIST: 360,
-  DEPOT_EVERY: 420,
+  DEPOT_EVERY: 400,
+  DEPOT_EVERY_LATE: 780,
   DEPOT_W: 48,
   DEPOT_H: 36,
+  HUD_BAR_H: 52,
 
   // Run length and scoring
   SECTIONS_TO_WIN: 10,
@@ -120,8 +123,13 @@ const CONFIG = {
   ],
   MUSIC_VOL: 0.35,
 
+  // Touch. Finger X follow speed multiplier on mobile.
+  TOUCH_FOLLOW: 1.0,
+
   // Drawing
   WATER_STRIPE: 10,
+  SCENERY_SPACING: 190,
+  SCENERY_CHANCE: 0.58,
 };
 
 const COLORS = {
@@ -153,6 +161,14 @@ const COLORS = {
   tankShot: "#f0b040",
   depot: "#e0a84a",
   depotDrum: "#c87820",
+  depotStripe: "#f0e8d8",
+  depotBand: "#c85878",
+  depotLabel: "#1e3a5c",
+  houseWall: "#e8e0d0",
+  houseRoof: "#2a2418",
+  houseWindow: "#1a2838",
+  houseTree: "#3a6a28",
+  houseTrunk: "#4a3820",
   bridge: "#8a8680",
   bridgeRail: "#4a4844",
   bridgeRoad: "#d2c878",
@@ -220,6 +236,10 @@ function riverBoundsForY(worldY) {
 
 function spawnInterval() {
   return Math.max(100, CONFIG.SPAWN_EVERY - difficultyT() * 160);
+}
+
+function depotInterval() {
+  return lerp(CONFIG.DEPOT_EVERY, CONFIG.DEPOT_EVERY_LATE, difficultyT());
 }
 
 function planeSpeedNow() {
@@ -420,6 +440,92 @@ const keys = {
   fire: false,
 };
 
+const isTouchDevice = window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+
+const touch = {
+  active: false,
+  targetX: CONFIG.WIDTH / 2,
+  id: null,
+};
+
+function canvasXFromTouch(touchPoint) {
+  const el = document.getElementById("game");
+  const rect = el.getBoundingClientRect();
+  const localX = touchPoint.clientX - rect.left;
+  const gameX = (localX / rect.width) * CONFIG.WIDTH;
+  return clamp(gameX, 8, CONFIG.WIDTH - 8);
+}
+
+function clearTouchInput() {
+  touch.active = false;
+  touch.id = null;
+  keys.fire = false;
+}
+
+function bindTouchControls() {
+  const el = document.getElementById("game");
+  const opts = { passive: false };
+
+  el.addEventListener(
+    "touchstart",
+    function (event) {
+      event.preventDefault();
+      unlockAudio();
+
+      if (game.state === "title" || game.state === "gameover" || game.state === "won") {
+        startRun(true);
+        return;
+      }
+
+      if (game.state === "paused") {
+        game.state = "playing";
+        return;
+      }
+
+      if (game.state !== "playing") return;
+      if (touch.id !== null) return;
+
+      const t = event.changedTouches[0];
+      touch.id = t.identifier;
+      touch.active = true;
+      touch.targetX = canvasXFromTouch(t);
+      keys.fire = true;
+      tryFire();
+    },
+    opts
+  );
+
+  el.addEventListener(
+    "touchmove",
+    function (event) {
+      if (!touch.active) return;
+      event.preventDefault();
+      for (let i = 0; i < event.changedTouches.length; i += 1) {
+        const t = event.changedTouches[i];
+        if (t.identifier === touch.id) {
+          touch.targetX = canvasXFromTouch(t);
+          break;
+        }
+      }
+    },
+    opts
+  );
+
+  function endTouch(event) {
+    for (let i = 0; i < event.changedTouches.length; i += 1) {
+      const t = event.changedTouches[i];
+      if (t.identifier === touch.id) {
+        event.preventDefault();
+        clearTouchInput();
+        return;
+      }
+    }
+  }
+
+  el.addEventListener("touchend", endTouch, opts);
+  el.addEventListener("touchcancel", endTouch, opts);
+}
+
 function isSteerLeft(key) {
   return key === "ArrowLeft" || key === "a" || key === "A";
 }
@@ -512,6 +618,7 @@ function bindInput() {
 
   window.addEventListener("blur", function () {
     keys.left = keys.right = keys.up = keys.down = keys.fire = false;
+    clearTouchInput();
   });
 
   window.addEventListener("click", function () {
@@ -704,6 +811,15 @@ function resetPlayer() {
 }
 
 function movePlayer(dt) {
+  if (touch.active) {
+    const dx = touch.targetX - player.x;
+    const step = CONFIG.PLAYER_SPEED * CONFIG.TOUCH_FOLLOW * dt;
+    if (Math.abs(dx) <= step) player.x = touch.targetX;
+    else player.x += Math.sign(dx) * step;
+    player.x = clamp(player.x, 8, CONFIG.WIDTH - 8);
+    return;
+  }
+
   let dir = 0;
   if (keys.left) dir -= 1;
   if (keys.right) dir += 1;
@@ -727,43 +843,33 @@ function drawPlayer(ctx) {
   if (game.invuln > 0 && Math.floor(game.time * 10) % 2 === 0) return;
   const x = player.x;
   const y = CONFIG.PLAYER_SCREEN_Y;
-  const tilt = ((keys.left ? -1 : 0) + (keys.right ? 1 : 0)) * 3;
+  let tilt = ((keys.left ? -1 : 0) + (keys.right ? 1 : 0)) * 3;
+  if (touch.active) tilt = clamp((touch.targetX - x) * 0.06, -4, 4);
 
   ctx.fillStyle = COLORS.playerWing;
-  ctx.beginPath();
-  ctx.moveTo(x - 18 + tilt, y + 8);
-  ctx.lineTo(x - 3, y - 2);
-  ctx.lineTo(x - 3, y + 10);
-  ctx.closePath();
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(x + 18 + tilt, y + 8);
-  ctx.lineTo(x + 3, y - 2);
-  ctx.lineTo(x + 3, y + 10);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.fillStyle = COLORS.playerBody;
-  ctx.fillRect(x - 4, y - 14, 8, 28);
-  ctx.beginPath();
-  ctx.moveTo(x, y - 18);
-  ctx.lineTo(x + 6, y + 6);
-  ctx.lineTo(x + 4, y + 16);
-  ctx.lineTo(x - 4, y + 16);
-  ctx.lineTo(x - 6, y + 6);
-  ctx.closePath();
-  ctx.fill();
+  ctx.fillRect(x - 22 + tilt, y + 4, 16, 6);
+  ctx.fillRect(x + 6 + tilt, y + 4, 16, 6);
+  ctx.fillRect(x - 10 + tilt, y + 8, 6, 4);
+  ctx.fillRect(x + 4 + tilt, y + 8, 6, 4);
 
   ctx.fillStyle = COLORS.playerOutline;
-  ctx.fillRect(x - 7, y + 12, 14, 3);
+  ctx.fillRect(x - 6 + tilt, y - 18, 12, 30);
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.fillRect(x - 5 + tilt, y - 17, 10, 28);
+
+  ctx.fillStyle = COLORS.playerWing;
+  ctx.fillRect(x - 3 + tilt, y - 24, 6, 8);
 
   ctx.fillStyle = COLORS.playerCockpit;
-  ctx.beginPath();
-  ctx.moveTo(x, y - 10);
-  ctx.lineTo(x + 3, y + 1);
-  ctx.lineTo(x - 3, y + 1);
-  ctx.closePath();
-  ctx.fill();
+  ctx.fillRect(x - 4 + tilt, y - 14, 8, 10);
+  ctx.fillRect(x - 2 + tilt, y - 11, 4, 4);
+
+  ctx.fillStyle = COLORS.playerOutline;
+  ctx.fillRect(x - 8 + tilt, y + 8, 16, 3);
+  ctx.fillRect(x - 2 + tilt, y + 11, 4, 8);
+
+  ctx.fillStyle = COLORS.playerWing;
+  ctx.fillRect(x - 5 + tilt, y + 17, 10, 3);
 }
 
 // -----------------------------------------------------------------------------
@@ -874,7 +980,7 @@ function clearEnemies() {
 }
 
 function enemySize(type) {
-  if (type === "boat") return { w: 32, h: 18 };
+  if (type === "boat") return { w: 36, h: 22 };
   if (type === "heli") return { w: 28, h: 16 };
   return { w: 40, h: 24 };
 }
@@ -1097,21 +1203,23 @@ function playerHitsEnemy() {
 }
 
 function drawBoat(ctx, x, y) {
-  ctx.fillStyle = COLORS.boat;
-  ctx.fillRect(x - 16, y - 2, 32, 10);
-  ctx.fillRect(x - 12, y - 6, 24, 6);
-  ctx.fillRect(x - 18, y + 1, 4, 5);
-  ctx.fillRect(x + 14, y + 1, 4, 5);
+  ctx.fillStyle = "#2a2420";
+  ctx.fillRect(x - 24, y - 1, 48, 7);
+  ctx.fillRect(x - 10, y - 9, 20, 8);
 
-  ctx.fillStyle = COLORS.boatCabin;
-  ctx.fillRect(x - 7, y - 14, 14, 12);
-  ctx.fillRect(x - 3, y - 17, 6, 4);
+  ctx.fillStyle = "#4a5868";
+  ctx.fillRect(x - 16, y - 6, 32, 5);
+  ctx.fillRect(x - 5, y - 12, 10, 6);
+
+  ctx.fillStyle = COLORS.boat;
+  ctx.fillRect(x - 26, y + 4, 52, 3);
 
   ctx.fillStyle = COLORS.heliGlass;
-  ctx.fillRect(x - 5, y - 12, 10, 4);
+  ctx.fillRect(x - 18, y - 4, 36, 2);
 
-  ctx.fillStyle = COLORS.boat;
-  ctx.fillRect(x - 1, y + 7, 3, 3);
+  ctx.fillStyle = COLORS.waterB;
+  ctx.fillRect(x - 28, y + 7, 8, 2);
+  ctx.fillRect(x + 20, y + 7, 8, 2);
 }
 
 function drawHeli(ctx, x, y, vx) {
@@ -1345,7 +1453,7 @@ function drawTankShots(ctx) {
 }
 
 function updateDepots(dt) {
-  if (game.cameraY - game.lastDepotAt >= CONFIG.DEPOT_EVERY) {
+  if (game.cameraY - game.lastDepotAt >= depotInterval()) {
     game.lastDepotAt = game.cameraY;
     spawnDepot();
   }
@@ -1378,24 +1486,30 @@ function updateDepots(dt) {
 }
 
 function drawDepot(ctx, x, y) {
-  ctx.fillStyle = "#3a2a10";
-  ctx.fillRect(x - 22, y - 16, 44, 34);
+  const w = 14;
+  const h = 56;
+  const left = x - w / 2;
+  const top = y - h / 2;
+  const bandH = 12;
+  const letters = ["F", "U", "E", "L"];
 
-  ctx.fillStyle = "#f0c040";
-  ctx.fillRect(x - 19, y - 13, 38, 28);
+  ctx.fillStyle = COLORS.depotBand;
+  ctx.fillRect(left - 1, top - 1, w + 2, 5);
+  ctx.fillRect(left - 1, top + h - 4, w + 2, 5);
 
-  ctx.fillStyle = "#2a2418";
-  ctx.fillRect(x - 19, y - 2, 38, 8);
+  for (let i = 0; i < 4; i += 1) {
+    const by = top + 4 + i * bandH;
+    ctx.fillStyle = i % 2 === 0 ? COLORS.depotStripe : COLORS.depotBand;
+    ctx.fillRect(left, by, w, bandH);
+  }
 
-  ctx.fillStyle = "#d8a028";
-  ctx.fillRect(x + 8, y - 22, 11, 11);
-  ctx.fillRect(x + 14, y - 25, 10, 5);
-
-  ctx.fillStyle = "#3a2a10";
-  ctx.font = "bold 13px Courier New, monospace";
+  ctx.fillStyle = COLORS.depotLabel;
+  ctx.font = "bold 9px Courier New, monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText("FUEL", x, y + 3);
+  for (let i = 0; i < letters.length; i += 1) {
+    ctx.fillText(letters[i], x, top + 4 + i * bandH + bandH / 2);
+  }
 }
 
 function drawDepots(ctx) {
@@ -1557,6 +1671,7 @@ function startRun(freshSeed) {
   audio.refuelWait = 0;
   audio.lowWait = 0;
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
+  clearTouchInput();
   resetPlayer();
   spawnDepot();
   placeBridgeArmor();
@@ -1578,6 +1693,7 @@ function respawnInSection() {
   game.lastDepotAt = game.cameraY;
   fireWait = 0;
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
+  clearTouchInput();
   resetPlayer();
   spawnDepot();
   placeBridgeArmor();
@@ -1594,6 +1710,7 @@ function loseLife(reason) {
   game.state = "dying";
   game.dyingTimer = CONFIG.DIE_TIME;
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
+  clearTouchInput();
 }
 
 // -----------------------------------------------------------------------------
@@ -1723,6 +1840,51 @@ function drawRiver(ctx) {
   }
 }
 
+function drawHouse(ctx, x, y, withTree) {
+  ctx.fillStyle = COLORS.houseWall;
+  ctx.fillRect(x - 12, y - 2, 24, 12);
+  ctx.fillStyle = COLORS.houseRoof;
+  ctx.fillRect(x - 14, y - 8, 28, 6);
+  ctx.fillStyle = COLORS.houseWindow;
+  ctx.fillRect(x - 8, y + 1, 4, 4);
+  ctx.fillRect(x + 2, y + 1, 4, 4);
+  if (withTree) {
+    ctx.fillStyle = COLORS.houseTrunk;
+    ctx.fillRect(x + 18, y + 4, 3, 8);
+    ctx.fillStyle = COLORS.houseTree;
+    ctx.fillRect(x + 12, y - 8, 12, 12);
+  }
+}
+
+function drawBankScenery(ctx) {
+  const step = CONFIG.SCENERY_SPACING;
+  const first = Math.floor((game.cameraY - 80) / step) * step;
+  for (let worldY = first; worldY < game.cameraY + CONFIG.HEIGHT + 80; worldY += step) {
+    const slot = Math.floor(worldY / step);
+    const rng = makeRng(mixSeed(game.seed, 500000 + slot));
+    if (rng() > CONFIG.SCENERY_CHANCE) continue;
+    if (Math.abs(worldY - currentBridgeY()) < CONFIG.BRIDGE_PINCH_DIST) continue;
+
+    const slice = getSlice(worldY);
+    const sy = worldToScreenY(worldY);
+    if (sy < -30 || sy > CONFIG.HEIGHT + 30) continue;
+
+    const onLeft = rng() < 0.5;
+    let x;
+    if (onLeft) {
+      const maxX = slice.left - 22;
+      if (maxX < 28) continue;
+      x = 12 + rng() * (maxX - 12);
+    } else {
+      const minX = slice.right + 14;
+      const maxX = CONFIG.WIDTH - 12;
+      if (maxX - minX < 24) continue;
+      x = minX + rng() * (maxX - minX - 24);
+    }
+    drawHouse(ctx, x, sy, rng() > 0.45);
+  }
+}
+
 function drawHud(ctx) {
   if (game.state === "title" || game.state === "gameover" || game.state === "won") return;
 
@@ -1750,58 +1912,77 @@ function drawHud(ctx) {
   if (CONFIG.MUSIC_TRACKS.length) {
     ctx.font = "11px Courier New, monospace";
     ctx.textAlign = "right";
-    ctx.textBaseline = "bottom";
+    ctx.textBaseline = "top";
     ctx.fillStyle = music.on ? COLORS.text : COLORS.fuelEmpty;
     const label = music.on
       ? "MUSIC ON  " + (music.trackIndex + 1) + "/" + CONFIG.MUSIC_TRACKS.length
       : "MUSIC OFF";
-    ctx.fillText(label, CONFIG.WIDTH - 8, CONFIG.HEIGHT - 52);
+    ctx.fillText(label, CONFIG.WIDTH - 8, 64);
   }
 }
 
 function drawFuelGauge(ctx) {
   if (game.state === "title" || game.state === "gameover" || game.state === "won") return;
-  const x = 56;
-  const y = CONFIG.HEIGHT - 38;
-  const w = CONFIG.WIDTH - 72;
-  const h = 22;
-  const frac = game.fuel / CONFIG.FUEL_MAX;
+
+  const barH = CONFIG.HUD_BAR_H;
+  const barY = CONFIG.HEIGHT - barH;
+  const frac = clamp(game.fuel / CONFIG.FUEL_MAX, 0, 1);
   const low = frac <= 0.22;
   const flashOn = !low || Math.floor(game.time * 6) % 2 === 0;
 
-  ctx.fillStyle = "#1a1810";
-  ctx.fillRect(8, y - 6, CONFIG.WIDTH - 16, h + 12);
-  ctx.fillStyle = "#c8a030";
-  ctx.fillRect(12, y - 2, 36, h + 4);
-  ctx.fillStyle = "#2a2418";
-  ctx.fillRect(16, y + 4, 28, 6);
-  ctx.fillStyle = "#f0c040";
-  ctx.fillRect(40, y - 8, 8, 8);
+  ctx.fillStyle = COLORS.bridge;
+  ctx.fillRect(0, barY, CONFIG.WIDTH, barH);
+  ctx.fillStyle = COLORS.bridgeRail;
+  ctx.fillRect(0, barY, CONFIG.WIDTH, 3);
 
-  ctx.fillStyle = "#2a3228";
-  ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.font = "bold 18px Courier New, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText(String(game.score), CONFIG.WIDTH / 2, barY + 5);
 
-  if (frac > 0.45) ctx.fillStyle = COLORS.fuelOk;
-  else if (frac > 0.22) ctx.fillStyle = COLORS.fuelLow;
-  else ctx.fillStyle = flashOn ? COLORS.fuelEmpty : "#fff0e8";
-  ctx.fillRect(x, y, Math.max(0, w * frac), h);
-
-  ctx.strokeStyle = low && flashOn ? "#fff0e8" : "#e8d48a";
-  ctx.lineWidth = 2;
-  ctx.strokeRect(x, y, w, h);
-  ctx.lineWidth = 1;
-
-  ctx.fillStyle = COLORS.text;
-  ctx.font = "bold 12px Courier New, monospace";
+  ctx.font = "bold 15px Courier New, monospace";
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText("FUEL", 14, y + h / 2);
+  ctx.fillText(String(game.lives), 14, barY + 16);
+
+  const gx = 64;
+  const gy = barY + 28;
+  const gw = CONFIG.WIDTH - 128;
+  const gh = 5;
+
+  ctx.fillStyle = "#1a1810";
+  ctx.fillRect(gx - 6, gy - 6, gw + 12, gh + 12);
+  ctx.fillStyle = "#2a2418";
+  ctx.fillRect(gx, gy, gw, gh);
+
+  ctx.fillStyle = COLORS.bridgeRoad;
+  ctx.fillRect(gx, gy + 1, gw, 1);
+  ctx.fillRect(gx + gw / 2 - 1, gy - 4, 2, gh + 8);
+  ctx.fillRect(gx - 1, gy - 4, 2, gh + 8);
+  ctx.fillRect(gx + gw - 1, gy - 4, 2, gh + 8);
+
+  ctx.fillStyle = COLORS.text;
+  ctx.font = "10px Courier New, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.fillText("E", gx, gy + gh + 5);
+  ctx.fillText("1/2", gx + gw / 2, gy + gh + 5);
+  ctx.fillText("F", gx + gw, gy + gh + 5);
+
+  const needleX = gx + gw * frac;
+  let needleColor = COLORS.playerBody;
+  if (frac <= 0.22) needleColor = flashOn ? COLORS.fuelEmpty : "#fff0e8";
+  else if (frac <= 0.45) needleColor = COLORS.fuelLow;
+  ctx.fillStyle = needleColor;
+  ctx.fillRect(needleX - 2, gy - 9, 4, gh + 18);
 
   if (low && flashOn && game.fuel > 0) {
     ctx.fillStyle = COLORS.fuelEmpty;
-    ctx.font = "bold 14px Courier New, monospace";
+    ctx.font = "bold 12px Courier New, monospace";
     ctx.textAlign = "center";
-    ctx.fillText("LOW FUEL", CONFIG.WIDTH / 2, y - 12);
+    ctx.textBaseline = "bottom";
+    ctx.fillText("LOW FUEL", CONFIG.WIDTH / 2, barY - 6);
   }
 }
 
@@ -1817,29 +1998,39 @@ function drawTitle(ctx) {
 
   ctx.fillStyle = COLORS.text;
   ctx.font = "16px Courier New, monospace";
-  ctx.fillText("press Enter to start", CONFIG.WIDTH / 2, 268);
+  ctx.fillText(isTouchDevice ? "tap to start" : "press Enter to start", CONFIG.WIDTH / 2, 268);
   ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, 298);
+  ctx.font = "12px Courier New, monospace";
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.fillText("v" + CONFIG.VERSION, CONFIG.WIDTH / 2, 322);
 
+  ctx.fillStyle = COLORS.text;
   ctx.font = "13px Courier New, monospace";
-  const lines = [
-    "clear " + CONFIG.SECTIONS_TO_WIN + " sections to win",
-    "arrows / WASD   steer",
-    "up / down       throttle",
-    "space           fire",
-    "P pause",
-    "M music on/off",
-    "[  previous song",
-    "]  next song",
-  ];
+  const lines = isTouchDevice
+    ? [
+        "clear " + CONFIG.SECTIONS_TO_WIN + " sections to win",
+        "hold + drag to steer",
+        "hold to fire",
+      ]
+    : [
+        "clear " + CONFIG.SECTIONS_TO_WIN + " sections to win",
+        "arrows / WASD   steer",
+        "up / down       throttle",
+        "space           fire",
+        "P pause",
+        "M music on/off",
+        "[  previous song",
+        "]  next song",
+      ];
   for (let i = 0; i < lines.length; i += 1) {
     ctx.fillText(lines[i], CONFIG.WIDTH / 2, 350 + i * 22);
   }
 
-  ctx.globalAlpha = 0.7;
-  ctx.font = "11px Courier New, monospace";
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.font = "bold 16px Courier New, monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "bottom";
-  ctx.fillText("© 2026 MACIEJ TUREK", CONFIG.WIDTH / 2, CONFIG.HEIGHT - 10);
+  ctx.fillText("© 2026 MACIEJ TUREK", CONFIG.WIDTH / 2, CONFIG.HEIGHT - 14);
   ctx.globalAlpha = 1;
 }
 
@@ -1852,7 +2043,11 @@ function drawPause(ctx) {
   ctx.font = "bold 28px Courier New, monospace";
   ctx.fillText("PAUSED", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 10);
   ctx.font = "16px Courier New, monospace";
-  ctx.fillText("press P to continue", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 24);
+  ctx.fillText(
+    isTouchDevice ? "tap to continue" : "press P to continue",
+    CONFIG.WIDTH / 2,
+    CONFIG.HEIGHT / 2 + 24
+  );
 }
 
 function drawGameOver(ctx) {
@@ -1873,7 +2068,11 @@ function drawGameOver(ctx) {
     ctx.fillStyle = COLORS.text;
   }
   ctx.font = "16px Courier New, monospace";
-  ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 72);
+  ctx.fillText(
+    isTouchDevice ? "tap to restart" : "press Enter to restart",
+    CONFIG.WIDTH / 2,
+    CONFIG.HEIGHT / 2 + 72
+  );
 }
 
 function drawWin(ctx) {
@@ -1895,7 +2094,11 @@ function drawWin(ctx) {
     ctx.fillStyle = COLORS.text;
   }
   ctx.font = "16px Courier New, monospace";
-  ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 72);
+  ctx.fillText(
+    isTouchDevice ? "tap to restart" : "press Enter to restart",
+    CONFIG.WIDTH / 2,
+    CONFIG.HEIGHT / 2 + 72
+  );
 }
 
 function drawSectionClear(ctx) {
@@ -1924,6 +2127,7 @@ function drawDebug(ctx) {
 function draw(ctx) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   drawRiver(ctx);
+  drawBankScenery(ctx);
 
   if (game.state !== "title") {
     drawBridge(ctx);
@@ -1956,7 +2160,9 @@ const ctx = canvas.getContext("2d");
 ctx.imageSmoothingEnabled = false;
 
 function fitCanvasToWindow() {
-  const scale = Math.min(window.innerWidth / CONFIG.WIDTH, window.innerHeight / CONFIG.HEIGHT);
+  const vw = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+  const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  const scale = Math.min(vw / CONFIG.WIDTH, vh / CONFIG.HEIGHT);
   canvas.style.width = Math.floor(CONFIG.WIDTH * scale) + "px";
   canvas.style.height = Math.floor(CONFIG.HEIGHT * scale) + "px";
 }
@@ -1977,7 +2183,11 @@ function loop(timestamp) {
 
 function boot() {
   bindInput();
+  bindTouchControls();
   window.addEventListener("resize", fitCanvasToWindow);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", fitCanvasToWindow);
+  }
   fitCanvasToWindow();
   game.seed = newSeed();
   game.state = "title";
