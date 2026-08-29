@@ -8,19 +8,19 @@
    --------------
    1. CONFIG        Tuning values (speeds, river, shots, enemies, fuel, lives).
    2. Seeded RNG    Deterministic random numbers from a seed.
-   3. Audio         Web Audio beeps. Starts after the first keypress.
+   3. Audio         Web Audio SFX + MP3 music player. First key starts audio.
    4. Input         Keyboard state (arrows + WASD + Space). P pause, M mute.
    5. River         Waypoints, interpolation, collision tests.
    6. Player        Position, movement, drawing.
-   7. Shots         Player projectiles (max two on screen).
+   7. Shots         Player projectiles. Hold Space for a stream.
    8. Explosions    Short expanding rings.
    9. Enemies       Boats, helicopters, planes. Spawn in water only.
   10. Depots        Fuel tanks: fly over to refill, or shoot for points.
   11. Bridges       One per section; shoot to clear and advance.
-  12. Game state    Title, play, pause, lives, game over.
-  13. Update        Move everything each frame.
-  14. Draw          River, units, HUD, overlays.
-  15. Loop / boot   requestAnimationFrame, resize, startup.
+   12. Game state    Title, play, pause, lives, win, game over, high score.
+   13. Update        Move everything each frame.
+   14. Draw          River, units, HUD, overlays.
+   15. Loop / boot   requestAnimationFrame, resize, startup.
 
    Where to tweak feel
    -------------------
@@ -48,8 +48,8 @@ const CONFIG = {
   // Channels around islands stay wide enough to fly without brushing banks.
   RIVER_MIN_WIDTH: 0.60,
   RIVER_MAX_WIDTH: 0.90,
-  RIVER_MIN_LATE: 0.50,
-  RIVER_MAX_LATE: 0.78,
+  RIVER_MIN_LATE: 0.48,
+  RIVER_MAX_LATE: 0.72,
   RIVER_START_WIDTH: 0.88,
   BANK_MARGIN: 10,
   WAYPOINT_SPACING: 140,
@@ -61,12 +61,12 @@ const CONFIG = {
   ISLAND_MAX_W: 52,
   ISLAND_WATER_GAP: 96,
 
-  // Shots
-  MAX_SHOTS: 2,
-  SHOT_SPEED: 480,
-  SHOT_W: 3,
-  SHOT_H: 12,
-  FIRE_COOLDOWN: 0.14,
+  // Shots. Several on screen so holding Space is a real stream.
+  MAX_SHOTS: 8,
+  SHOT_SPEED: 620,
+  SHOT_W: 5,
+  SHOT_H: 16,
+  FIRE_COOLDOWN: 0.1,
 
   // Enemies
   MAX_ENEMIES: 6,
@@ -78,6 +78,13 @@ const CONFIG = {
   HELI_SCORE: 60,
   PLANE_SCORE: 100,
   DEPOT_SCORE: 80,
+  TANK_SCORE: 150,
+  TANK_HP: 2,
+  TANK_SPEED: 58,
+  TANK_FIRE_EVERY: 1.05,
+  TANK_SHOT_SPEED: 240,
+  TANK_SHOT_W: 5,
+  TANK_SHOT_H: 12,
 
   // Fuel
   FUEL_MAX: 100,
@@ -85,18 +92,33 @@ const CONFIG = {
   FUEL_DRAIN_FAST: 3.2,
   FUEL_REFILL: 42,
 
-  // Sections / bridges
-  SECTION_LENGTH: 1400,
+  // Sections / bridges. Pinch remaining 0.40 = 60% narrower at the span.
+  SECTION_LENGTH: 4200,
   BRIDGE_HEIGHT: 22,
+  BRIDGE_PINCH: 0.40,
+  BRIDGE_PINCH_DIST: 360,
   DEPOT_EVERY: 420,
-  DEPOT_W: 36,
-  DEPOT_H: 28,
+  DEPOT_W: 48,
+  DEPOT_H: 36,
+
+  // Run length and scoring
+  SECTIONS_TO_WIN: 10,
+  BRIDGE_BONUS: 200,
+  BRIDGE_BEAT: 0.85,
+  HS_KEY: "deltaRunHighScore",
 
   // Lives / polish
   LIVES: 3,
   DIE_TIME: 0.55,
   INVULN_TIME: 1.4,
   BLAST_LIFE: 0.38,
+
+  // Music. MP3 files in Music/. M on/off, [ prev, ] next. First key starts playback.
+  MUSIC_TRACKS: [
+    "Music/River Rush.mp3",
+    "Music/River Rush 3.mp3",
+  ],
+  MUSIC_VOL: 0.35,
 
   // Drawing
   WATER_STRIPE: 10,
@@ -115,12 +137,20 @@ const COLORS = {
   playerCockpit: "#1e2a22",
   playerOutline: "#3a2e10",
   shot: "#fff4c2",
+  shotGlow: "#ffe060",
   boat: "#c45a2a",
   boatCabin: "#5a2e1c",
   heli: "#6aa08a",
+  heliDark: "#4a7864",
   heliRotor: "#d8e0d0",
+  heliGlass: "#1e2e28",
   plane: "#d24a4a",
+  planeDark: "#9a3434",
   planeWing: "#f0d0c8",
+  tankHull: "#6b734c",
+  tankTread: "#2c2e24",
+  tankTurret: "#4e5538",
+  tankShot: "#f0b040",
   depot: "#e0a84a",
   depotDrum: "#c87820",
   bridge: "#8a8680",
@@ -169,12 +199,19 @@ function boxesOverlap(ax, ay, aw, ah, bx, by, bw, bh) {
 }
 
 function sectionCap() {
-  return Math.min(game.section, 10);
+  return Math.min(game.section, CONFIG.SECTIONS_TO_WIN);
+}
+
+function difficultyT() {
+  return (sectionCap() - 1) / Math.max(1, CONFIG.SECTIONS_TO_WIN - 1);
 }
 
 function riverBoundsForY(worldY) {
-  const section = Math.min(10, 1 + Math.floor(Math.max(0, worldY) / CONFIG.SECTION_LENGTH));
-  const t = (section - 1) / 9;
+  const section = Math.min(
+    CONFIG.SECTIONS_TO_WIN,
+    1 + Math.floor(Math.max(0, worldY) / CONFIG.SECTION_LENGTH)
+  );
+  const t = (section - 1) / Math.max(1, CONFIG.SECTIONS_TO_WIN - 1);
   return {
     minW: CONFIG.WIDTH * lerp(CONFIG.RIVER_MIN_WIDTH, CONFIG.RIVER_MIN_LATE, t),
     maxW: CONFIG.WIDTH * lerp(CONFIG.RIVER_MAX_WIDTH, CONFIG.RIVER_MAX_LATE, t),
@@ -182,15 +219,29 @@ function riverBoundsForY(worldY) {
 }
 
 function spawnInterval() {
-  return Math.max(140, CONFIG.SPAWN_EVERY - (sectionCap() - 1) * 14);
+  return Math.max(100, CONFIG.SPAWN_EVERY - difficultyT() * 160);
 }
 
 function planeSpeedNow() {
-  return CONFIG.PLANE_SPEED + (sectionCap() - 1) * 16;
+  return CONFIG.PLANE_SPEED + difficultyT() * 180;
 }
 
 function maxEnemiesNow() {
-  return Math.min(10, CONFIG.MAX_ENEMIES + Math.floor((sectionCap() - 1) / 2));
+  return Math.min(12, CONFIG.MAX_ENEMIES + Math.floor(difficultyT() * 6));
+}
+
+function tankSpeedNow() {
+  return CONFIG.TANK_SPEED + difficultyT() * 42;
+}
+
+function tankFireEveryNow() {
+  return Math.max(0.48, CONFIG.TANK_FIRE_EVERY - difficultyT() * 0.5);
+}
+
+function tankCountNow() {
+  if (sectionCap() >= 7) return 3;
+  if (sectionCap() >= 3) return 2;
+  return 1;
 }
 
 function currentBridgeY() {
@@ -201,7 +252,34 @@ function isBridgeZoneIndex(index) {
   const y = index * CONFIG.WAYPOINT_SPACING;
   const nearest = Math.round(y / CONFIG.SECTION_LENGTH) * CONFIG.SECTION_LENGTH;
   if (nearest < CONFIG.SECTION_LENGTH) return false;
-  return Math.abs(y - nearest) < 110;
+  return Math.abs(y - nearest) < CONFIG.BRIDGE_PINCH_DIST + 40;
+}
+
+function pinchTightness() {
+  return lerp(CONFIG.BRIDGE_PINCH, 0.32, difficultyT());
+}
+
+function pinchToward(worldY, bridgeY) {
+  const ahead = bridgeY - worldY;
+  const behind = worldY - bridgeY;
+  const dist = CONFIG.BRIDGE_PINCH_DIST;
+  const tight = pinchTightness();
+  if (ahead >= 0 && ahead <= dist) {
+    return lerp(1, tight, smoothstep(1 - ahead / dist));
+  }
+  if (behind > 0 && behind < 140) {
+    return lerp(1, tight, smoothstep(1 - behind / 140));
+  }
+  return 1;
+}
+
+function widthPinch(worldY) {
+  let factor = pinchToward(worldY, currentBridgeY());
+  if (game.section > 1) {
+    const prev = currentBridgeY() - CONFIG.SECTION_LENGTH;
+    factor = Math.min(factor, pinchToward(worldY, prev));
+  }
+  return factor;
 }
 
 // -----------------------------------------------------------------------------
@@ -211,28 +289,82 @@ function isBridgeZoneIndex(index) {
 const audio = {
   ctx: null,
   unlocked: false,
-  muted: false,
   refuelWait: 0,
   lowWait: 0,
 };
 
+const music = {
+  track: null,
+  trackIndex: 0,
+  on: true,
+};
+
 function canPlaySound() {
-  return audio.unlocked && !audio.muted && audio.ctx;
+  return audio.unlocked && audio.ctx;
 }
 
 function unlockAudio() {
-  if (audio.unlocked) return;
+  if (audio.unlocked) {
+    syncFileMusic();
+    return;
+  }
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return;
   audio.ctx = new AC();
   if (audio.ctx.state === "suspended") audio.ctx.resume();
   audio.unlocked = true;
+  initFileMusic();
+  syncFileMusic();
 }
 
-function playTone(freq, dur, type, vol, slide) {
+function initFileMusic() {
+  if (music.track || !CONFIG.MUSIC_TRACKS.length) return;
+  music.track = new Audio();
+  music.track.loop = true;
+  music.track.preload = "auto";
+  loadMusicTrack(0, false);
+}
+
+function loadMusicTrack(index, playNow) {
+  if (!music.track || !CONFIG.MUSIC_TRACKS.length) return;
+  const count = CONFIG.MUSIC_TRACKS.length;
+  music.trackIndex = ((index % count) + count) % count;
+  music.track.src = CONFIG.MUSIC_TRACKS[music.trackIndex];
+  music.track.load();
+  if (playNow && music.on && audio.unlocked) {
+    music.track.play().catch(function () {});
+  }
+}
+
+function syncFileMusic() {
+  if (!music.track || !audio.unlocked) return;
+  music.track.volume = music.on ? CONFIG.MUSIC_VOL : 0;
+  if (music.on) {
+    if (music.track.paused) music.track.play().catch(function () {});
+  } else {
+    music.track.pause();
+  }
+}
+
+function toggleMusic() {
+  music.on = !music.on;
+  syncFileMusic();
+}
+
+function musicNext() {
+  if (!CONFIG.MUSIC_TRACKS.length) return;
+  loadMusicTrack(music.trackIndex + 1, music.on);
+}
+
+function musicPrev() {
+  if (!CONFIG.MUSIC_TRACKS.length) return;
+  loadMusicTrack(music.trackIndex - 1, music.on);
+}
+
+function playTone(freq, dur, type, vol, slide, delay) {
   if (!canPlaySound()) return;
   const ctx = audio.ctx;
-  const t = ctx.currentTime;
+  const t = ctx.currentTime + (delay || 0);
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
   osc.type = type;
@@ -247,7 +379,7 @@ function playTone(freq, dur, type, vol, slide) {
 }
 
 function soundShoot() {
-  playTone(920, 0.07, "square", 0.05, 420);
+  playTone(1100, 0.08, "square", 0.08, 380);
 }
 
 function soundPop() {
@@ -262,8 +394,18 @@ function soundRefuel() {
   playTone(520, 0.06, "triangle", 0.04, 760);
 }
 
+function soundTankShot() {
+  playTone(240, 0.09, "square", 0.05, 110);
+}
+
 function soundLowFuel() {
   playTone(196, 0.18, "square", 0.06);
+}
+
+function soundClear() {
+  playTone(392, 0.12, "square", 0.07);
+  playTone(523, 0.14, "square", 0.07, 0, 0.12);
+  playTone(784, 0.22, "square", 0.08, 0, 0.26);
 }
 
 // -----------------------------------------------------------------------------
@@ -294,8 +436,8 @@ function isSlowDown(key) {
   return key === "ArrowDown" || key === "s" || key === "S";
 }
 
-function isFire(key) {
-  return key === " " || key === "Spacebar";
+function isFireEvent(event) {
+  return event.key === " " || event.key === "Spacebar" || event.code === "Space";
 }
 
 function bindInput() {
@@ -311,12 +453,22 @@ function bindInput() {
       "Spacebar",
       "Enter",
     ];
-    if (block.indexOf(event.key) !== -1) {
+    if (block.indexOf(event.key) !== -1 || event.code === "Space") {
       event.preventDefault();
     }
 
     if (event.key === "m" || event.key === "M") {
-      audio.muted = !audio.muted;
+      toggleMusic();
+      return;
+    }
+
+    if (event.key === "[") {
+      musicPrev();
+      return;
+    }
+
+    if (event.key === "]") {
+      musicNext();
       return;
     }
 
@@ -327,7 +479,7 @@ function bindInput() {
     }
 
     if (event.key === "Enter" && !event.repeat) {
-      if (game.state === "title" || game.state === "gameover") {
+      if (game.state === "title" || game.state === "gameover" || game.state === "won") {
         startRun(true);
       }
       return;
@@ -344,9 +496,9 @@ function bindInput() {
     if (isSpeedUp(event.key)) keys.up = true;
     if (isSlowDown(event.key)) keys.down = true;
 
-    if (isFire(event.key)) {
+    if (isFireEvent(event)) {
       keys.fire = true;
-      if (!event.repeat) tryFire();
+      tryFire();
     }
   });
 
@@ -355,7 +507,7 @@ function bindInput() {
     if (isSteerRight(event.key)) keys.right = false;
     if (isSpeedUp(event.key)) keys.up = false;
     if (isSlowDown(event.key)) keys.down = false;
-    if (isFire(event.key)) keys.fire = false;
+    if (isFireEvent(event)) keys.fire = false;
   });
 
   window.addEventListener("blur", function () {
@@ -453,8 +605,9 @@ function getSlice(worldY) {
   const b = getWaypoint(i + 1);
 
   const center = lerp(a.center, b.center, f);
-  const width = lerp(a.width, b.width, f);
-  const islandW = lerp(a.islandW, b.islandW, f);
+  const pinch = widthPinch(worldY);
+  const width = lerp(a.width, b.width, f) * pinch;
+  const islandW = pinch < 0.9 ? 0 : lerp(a.islandW, b.islandW, f);
   const islandOff = lerp(a.islandOff, b.islandOff, f);
 
   const left = center - width / 2;
@@ -559,9 +712,10 @@ function movePlayer(dt) {
 }
 
 function currentScrollSpeed() {
-  if (keys.up && !keys.down) return CONFIG.SCROLL_FAST;
-  if (keys.down && !keys.up) return CONFIG.SCROLL_SLOW;
-  return CONFIG.SCROLL_BASE;
+  const boost = 1 + difficultyT() * 0.38;
+  if (keys.up && !keys.down) return CONFIG.SCROLL_FAST * boost;
+  if (keys.down && !keys.up) return CONFIG.SCROLL_SLOW * boost;
+  return CONFIG.SCROLL_BASE * boost;
 }
 
 function playerWorldY() {
@@ -626,6 +780,7 @@ let fireWait = 0;
 
 function tryFire() {
   if (game.state !== "playing") return;
+  if (game.bridgeBeat > 0) return;
   if (shots.length >= CONFIG.MAX_SHOTS) return;
   if (fireWait > 0) return;
   shots.push({
@@ -652,11 +807,14 @@ function updateShots(dt) {
 }
 
 function drawShots(ctx) {
-  ctx.fillStyle = COLORS.shot;
   for (let i = 0; i < shots.length; i += 1) {
     const shot = shots[i];
     const y = worldToScreenY(shot.worldY);
-    ctx.fillRect(shot.x - CONFIG.SHOT_W / 2, y - CONFIG.SHOT_H, CONFIG.SHOT_W, CONFIG.SHOT_H);
+    const x = shot.x - CONFIG.SHOT_W / 2;
+    ctx.fillStyle = COLORS.shotGlow;
+    ctx.fillRect(x - 1, y - CONFIG.SHOT_H, CONFIG.SHOT_W + 2, CONFIG.SHOT_H);
+    ctx.fillStyle = COLORS.shot;
+    ctx.fillRect(x, y - CONFIG.SHOT_H, CONFIG.SHOT_W, CONFIG.SHOT_H);
   }
 }
 
@@ -716,9 +874,9 @@ function clearEnemies() {
 }
 
 function enemySize(type) {
-  if (type === "boat") return { w: 22, h: 12 };
-  if (type === "heli") return { w: 18, h: 16 };
-  return { w: 26, h: 10 };
+  if (type === "boat") return { w: 32, h: 18 };
+  if (type === "heli") return { w: 28, h: 16 };
+  return { w: 40, h: 24 };
 }
 
 function enemyScore(type) {
@@ -729,7 +887,7 @@ function enemyScore(type) {
 
 function spawnEnemy() {
   if (enemies.length >= maxEnemiesNow()) return;
-  if (Math.abs(game.cameraY + CONFIG.HEIGHT - 48 - currentBridgeY()) < 70) return;
+  if (Math.abs(game.cameraY + CONFIG.HEIGHT - 48 - currentBridgeY()) < CONFIG.BRIDGE_PINCH_DIST) return;
 
   game.spawnIndex += 1;
   const rng = makeRng(mixSeed(game.seed, 900000 + game.spawnIndex));
@@ -808,18 +966,6 @@ function resolveHits() {
     const shot = shots[s];
     let used = false;
 
-    if (Math.abs(shot.worldY - currentBridgeY()) < CONFIG.BRIDGE_HEIGHT / 2 + 8) {
-      const slice = getSlice(currentBridgeY());
-      if (shot.x > slice.left && shot.x < slice.right) {
-        const bridgeY = currentBridgeY();
-        destroyBridge();
-        addBlast(shot.x, bridgeY, true);
-        soundPop();
-        shots.splice(s, 1);
-        continue;
-      }
-    }
-
     for (let d = depots.length - 1; d >= 0; d -= 1) {
       const depot = depots[d];
       if (
@@ -844,6 +990,47 @@ function resolveHits() {
       }
     }
     if (used) continue;
+
+    for (let t = tanks.length - 1; t >= 0; t -= 1) {
+      const tank = tanks[t];
+      if (
+        boxesOverlap(
+          shot.x,
+          shot.worldY,
+          CONFIG.SHOT_W,
+          CONFIG.SHOT_H,
+          tank.x,
+          tank.worldY,
+          tank.w,
+          tank.h
+        )
+      ) {
+        tank.hp -= 1;
+        tank.hurt = 0.16;
+        addBlast(tank.x, tank.worldY, tank.hp <= 0);
+        soundPop();
+        shots.splice(s, 1);
+        used = true;
+        if (tank.hp <= 0) {
+          addScore(CONFIG.TANK_SCORE);
+          tanks.splice(t, 1);
+        }
+        break;
+      }
+    }
+    if (used) continue;
+
+    if (Math.abs(shot.worldY - currentBridgeY()) < CONFIG.BRIDGE_HEIGHT / 2 + 8) {
+      const slice = getSlice(currentBridgeY());
+      if (shot.x > slice.left && shot.x < slice.right) {
+        const bridgeY = currentBridgeY();
+        destroyBridge();
+        addBlast(shot.x, bridgeY, true);
+        soundPop();
+        shots.splice(s, 1);
+        continue;
+      }
+    }
 
     for (let e = enemies.length - 1; e >= 0; e -= 1) {
       const enemy = enemies[e];
@@ -889,60 +1076,96 @@ function playerHitsEnemy() {
       return true;
     }
   }
+  for (let i = 0; i < tanks.length; i += 1) {
+    const tank = tanks[i];
+    if (
+      boxesOverlap(
+        player.x,
+        py,
+        CONFIG.PLAYER_HIT_W,
+        CONFIG.PLAYER_HIT_H,
+        tank.x,
+        tank.worldY,
+        tank.w,
+        tank.h
+      )
+    ) {
+      return true;
+    }
+  }
   return false;
 }
 
 function drawBoat(ctx, x, y) {
   ctx.fillStyle = COLORS.boat;
-  ctx.beginPath();
-  ctx.moveTo(x - 11, y + 5);
-  ctx.lineTo(x - 8, y - 5);
-  ctx.lineTo(x + 8, y - 5);
-  ctx.lineTo(x + 11, y + 5);
-  ctx.closePath();
-  ctx.fill();
+  ctx.fillRect(x - 16, y - 2, 32, 10);
+  ctx.fillRect(x - 12, y - 6, 24, 6);
+  ctx.fillRect(x - 18, y + 1, 4, 5);
+  ctx.fillRect(x + 14, y + 1, 4, 5);
+
   ctx.fillStyle = COLORS.boatCabin;
-  ctx.fillRect(x - 4, y - 3, 8, 6);
+  ctx.fillRect(x - 7, y - 14, 14, 12);
+  ctx.fillRect(x - 3, y - 17, 6, 4);
+
+  ctx.fillStyle = COLORS.heliGlass;
+  ctx.fillRect(x - 5, y - 12, 10, 4);
+
+  ctx.fillStyle = COLORS.boat;
+  ctx.fillRect(x - 1, y + 7, 3, 3);
 }
 
-function drawHeli(ctx, x, y) {
-  const spin = game.time * 14;
-  ctx.strokeStyle = COLORS.heliRotor;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(x - Math.cos(spin) * 12, y - 8 - Math.sin(spin) * 3);
-  ctx.lineTo(x + Math.cos(spin) * 12, y - 8 + Math.sin(spin) * 3);
-  ctx.stroke();
-  ctx.lineWidth = 1;
+function drawHeli(ctx, x, y, vx) {
+  const dir = vx < 0 ? -1 : 1;
+  const frame = Math.floor(game.time * 14) % 2;
+
+  ctx.fillStyle = COLORS.heliRotor;
+  ctx.fillRect(x - 12, y + 8, 24, 3);
+  ctx.fillRect(x - 10, y + 4, 3, 6);
+  ctx.fillRect(x + 7, y + 4, 3, 6);
 
   ctx.fillStyle = COLORS.heli;
-  ctx.beginPath();
-  ctx.arc(x, y, 7, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillRect(x + 8, y - 2, 8, 3);
-  ctx.fillRect(x - 8, y + 5, 16, 2);
+  ctx.fillRect(dir > 0 ? x + 4 : x - 18, y - 2, 14, 5);
+  ctx.fillRect(dir > 0 ? x + 14 : x - 18, y - 8, 4, 8);
+  ctx.fillRect(x - 10, y - 6, 20, 14);
+
+  ctx.fillStyle = COLORS.heliGlass;
+  ctx.fillRect(dir > 0 ? x - 10 : x + 2, y - 4, 8, 7);
+
+  ctx.fillStyle = COLORS.heliRotor;
+  if (frame === 0) ctx.fillRect(x - 16, y - 12, 32, 3);
+  else ctx.fillRect(x - 10, y - 12, 20, 3);
 }
 
 function drawFoePlane(ctx, x, y, vx) {
   const dir = vx < 0 ? -1 : 1;
+
   ctx.fillStyle = COLORS.planeWing;
-  ctx.fillRect(x - 12, y - 2, 24, 4);
+  ctx.fillRect(x - 2, y - 18, 8, 4);
+  ctx.fillRect(x - 6, y - 14, 16, 6);
+  ctx.fillRect(x - 2, y + 14, 8, 4);
+  ctx.fillRect(x - 6, y + 8, 16, 6);
+  ctx.fillRect(x - 8, y - 8, 20, 16);
+
   ctx.fillStyle = COLORS.plane;
-  ctx.beginPath();
-  ctx.moveTo(x + dir * 14, y);
-  ctx.lineTo(x - dir * 10, y - 5);
-  ctx.lineTo(x - dir * 10, y + 5);
-  ctx.closePath();
-  ctx.fill();
+  ctx.fillRect(x - 18, y - 5, 36, 10);
+  ctx.fillRect(dir > 0 ? x + 18 : x - 24, y - 3, 6, 6);
+  ctx.fillRect(dir > 0 ? x + 24 : x - 28, y - 1, 4, 2);
+
+  ctx.fillStyle = COLORS.planeDark;
+  ctx.fillRect(dir > 0 ? x - 18 : x + 12, y - 12, 6, 24);
+  ctx.fillRect(dir > 0 ? x - 20 : x + 10, y - 2, 10, 4);
+
+  ctx.fillStyle = COLORS.heliGlass;
+  ctx.fillRect(dir > 0 ? x + 6 : x - 12, y - 3, 8, 6);
 }
 
 function drawEnemies(ctx) {
   for (let i = 0; i < enemies.length; i += 1) {
     const enemy = enemies[i];
     const y = worldToScreenY(enemy.worldY);
-    if (y < -30 || y > CONFIG.HEIGHT + 30) continue;
+    if (y < -40 || y > CONFIG.HEIGHT + 40) continue;
     if (enemy.type === "boat") drawBoat(ctx, enemy.x, y);
-    else if (enemy.type === "heli") drawHeli(ctx, enemy.x, y);
+    else if (enemy.type === "heli") drawHeli(ctx, enemy.x, y, enemy.vx);
     else drawFoePlane(ctx, enemy.x, y, enemy.vx);
   }
 }
@@ -965,7 +1188,7 @@ function spawnDepot() {
   let worldY = startY;
   for (let n = 0; n < 12 && x === null; n += 1) {
     worldY = startY + n * 24;
-    if (Math.abs(worldY - currentBridgeY()) < 90) continue;
+    if (Math.abs(worldY - currentBridgeY()) < CONFIG.BRIDGE_PINCH_DIST) continue;
     x = pickWaterX(worldY, CONFIG.DEPOT_W / 2, rng);
   }
   if (x === null) return;
@@ -975,6 +1198,150 @@ function spawnDepot() {
     w: CONFIG.DEPOT_W,
     h: CONFIG.DEPOT_H,
   });
+}
+
+const tanks = [];
+const tankShots = [];
+
+function clearTanks() {
+  tanks.length = 0;
+  tankShots.length = 0;
+}
+
+function placeBridgeArmor() {
+  const by = currentBridgeY();
+  for (let i = 0; i < tanks.length; i += 1) {
+    if (tanks[i].section === game.section) return;
+  }
+
+  const slice = getSlice(by);
+  const count = tankCountNow();
+  const left = slice.left + 30;
+  const right = slice.right - 30;
+  if (right - left < 44) return;
+
+  const speed = tankSpeedNow();
+  for (let n = 0; n < count; n += 1) {
+    const t = count === 1 ? 0.5 : (n + 1) / (count + 1);
+    tanks.push({
+      x: lerp(left, right, t),
+      worldY: by,
+      vx: (n % 2 === 0 ? 1 : -1) * speed,
+      w: 38,
+      h: 24,
+      hp: CONFIG.TANK_HP,
+      hurt: 0,
+      fireWait: 0.4 + n * 0.45,
+      section: game.section,
+    });
+  }
+}
+
+function updateTanks(dt) {
+  placeBridgeArmor();
+
+  for (let i = tanks.length - 1; i >= 0; i -= 1) {
+    const tank = tanks[i];
+    if (tank.section !== game.section) {
+      tanks.splice(i, 1);
+      continue;
+    }
+    tank.worldY = currentBridgeY();
+
+    const slice = getSlice(tank.worldY);
+    tank.x += tank.vx * dt;
+    const lo = slice.left + 26;
+    const hi = slice.right - 26;
+    if (tank.x < lo) {
+      tank.x = lo;
+      tank.vx = Math.abs(tank.vx);
+    } else if (tank.x > hi) {
+      tank.x = hi;
+      tank.vx = -Math.abs(tank.vx);
+    }
+
+    if (tank.hurt > 0) tank.hurt -= dt;
+
+    const sy = worldToScreenY(tank.worldY);
+    tank.fireWait -= dt;
+    if (tank.fireWait <= 0 && sy > -10 && sy < CONFIG.HEIGHT - 40) {
+      tank.fireWait = tankFireEveryNow();
+      tankShots.push({
+        x: tank.x,
+        worldY: tank.worldY - 12,
+      });
+      soundTankShot();
+    }
+
+    if (sy > CONFIG.HEIGHT + 50) tanks.splice(i, 1);
+  }
+
+  for (let s = tankShots.length - 1; s >= 0; s -= 1) {
+    tankShots[s].worldY -= CONFIG.TANK_SHOT_SPEED * dt;
+    const screenY = worldToScreenY(tankShots[s].worldY);
+    if (screenY > CONFIG.HEIGHT + 20 || screenY < -20) {
+      tankShots.splice(s, 1);
+    }
+  }
+}
+
+function playerHitsTankShot() {
+  const py = playerWorldY();
+  for (let i = 0; i < tankShots.length; i += 1) {
+    const shot = tankShots[i];
+    if (
+      boxesOverlap(
+        player.x,
+        py,
+        CONFIG.PLAYER_HIT_W,
+        CONFIG.PLAYER_HIT_H,
+        shot.x,
+        shot.worldY,
+        CONFIG.TANK_SHOT_W,
+        CONFIG.TANK_SHOT_H
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function drawTank(ctx, tank) {
+  const x = tank.x;
+  const y = worldToScreenY(tank.worldY);
+  if (y < -40 || y > CONFIG.HEIGHT + 40) return;
+  const flash = tank.hurt > 0;
+
+  ctx.fillStyle = flash ? "#8a8a6a" : COLORS.tankTread;
+  ctx.fillRect(x - 21, y - 11, 7, 22);
+  ctx.fillRect(x + 14, y - 11, 7, 22);
+
+  ctx.fillStyle = flash ? "#d8d8a0" : COLORS.tankHull;
+  ctx.fillRect(x - 15, y - 10, 30, 20);
+
+  ctx.fillStyle = flash ? "#c8c888" : COLORS.tankTurret;
+  ctx.beginPath();
+  ctx.arc(x, y, 8, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = flash ? "#8a8a6a" : COLORS.tankTread;
+  ctx.fillRect(x - 3, y + 6, 6, 16);
+}
+
+function drawTanks(ctx) {
+  for (let i = 0; i < tanks.length; i += 1) {
+    drawTank(ctx, tanks[i]);
+  }
+}
+
+function drawTankShots(ctx) {
+  ctx.fillStyle = COLORS.tankShot;
+  for (let i = 0; i < tankShots.length; i += 1) {
+    const shot = tankShots[i];
+    const y = worldToScreenY(shot.worldY);
+    ctx.fillRect(shot.x - CONFIG.TANK_SHOT_W / 2, y, CONFIG.TANK_SHOT_W, CONFIG.TANK_SHOT_H);
+  }
 }
 
 function updateDepots(dt) {
@@ -1012,23 +1379,23 @@ function updateDepots(dt) {
 
 function drawDepot(ctx, x, y) {
   ctx.fillStyle = "#3a2a10";
-  ctx.fillRect(x - 16, y - 12, 32, 26);
+  ctx.fillRect(x - 22, y - 16, 44, 34);
 
   ctx.fillStyle = "#f0c040";
-  ctx.fillRect(x - 14, y - 10, 28, 22);
+  ctx.fillRect(x - 19, y - 13, 38, 28);
 
   ctx.fillStyle = "#2a2418";
-  ctx.fillRect(x - 14, y - 2, 28, 6);
+  ctx.fillRect(x - 19, y - 2, 38, 8);
 
   ctx.fillStyle = "#d8a028";
-  ctx.fillRect(x + 6, y - 16, 8, 8);
-  ctx.fillRect(x + 10, y - 18, 8, 4);
+  ctx.fillRect(x + 8, y - 22, 11, 11);
+  ctx.fillRect(x + 14, y - 25, 10, 5);
 
   ctx.fillStyle = "#3a2a10";
-  ctx.font = "bold 9px Courier New, monospace";
+  ctx.font = "bold 13px Courier New, monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText("FUEL", x, y + 2);
+  ctx.fillText("FUEL", x, y + 3);
 }
 
 function drawDepots(ctx) {
@@ -1055,7 +1422,22 @@ function playerHitsBridge() {
 }
 
 function destroyBridge() {
+  const by = currentBridgeY();
+  for (let i = tanks.length - 1; i >= 0; i -= 1) {
+    if (tanks[i].section === game.section) {
+      addBlast(tanks[i].x, by, true);
+      tanks.splice(i, 1);
+    }
+  }
+  const bonus = CONFIG.BRIDGE_BONUS * game.section;
+  addScore(bonus);
+  game.clearBonus = bonus;
   game.section += 1;
+  game.bridgeBeat = CONFIG.BRIDGE_BEAT;
+  soundClear();
+  if (game.section > CONFIG.SECTIONS_TO_WIN) {
+    game.pendingWin = true;
+  }
 }
 
 function drawBridge(ctx) {
@@ -1101,6 +1483,11 @@ const game = {
   spawnIndex: 0,
   lastDepotAt: 0,
   depotIndex: 0,
+  bridgeBeat: 0,
+  pendingWin: false,
+  clearBonus: 0,
+  newRecord: false,
+  startHigh: 0,
   debug: false,
   fps: 0,
   fpsAccum: 0,
@@ -1111,9 +1498,32 @@ function newSeed() {
   return (Math.floor(Math.random() * 0xffffffff) || 1) >>> 0;
 }
 
+function loadHighScore() {
+  try {
+    const n = parseInt(localStorage.getItem(CONFIG.HS_KEY), 10);
+    if (n > 0) game.highScore = n;
+  } catch (err) {
+    // File open without storage still plays; score just stays in memory.
+  }
+}
+
+function saveHighScore() {
+  if (game.score > game.highScore) game.highScore = game.score;
+  if (game.score > game.startHigh) game.newRecord = true;
+  try {
+    localStorage.setItem(CONFIG.HS_KEY, String(game.highScore));
+  } catch (err) {
+    // Ignore quota / private-mode failures.
+  }
+}
+
 function addScore(points) {
   game.score += points;
-  if (game.score > game.highScore) game.highScore = game.score;
+  if (game.score > game.highScore) {
+    game.highScore = game.score;
+    game.newRecord = true;
+    saveHighScore();
+  }
 }
 
 function startRun(freshSeed) {
@@ -1121,6 +1531,7 @@ function startRun(freshSeed) {
   clearRiver();
   clearShots();
   clearEnemies();
+  clearTanks();
   clearDepots();
   clearBlasts();
   game.state = "playing";
@@ -1137,12 +1548,18 @@ function startRun(freshSeed) {
   game.spawnIndex = 0;
   game.lastDepotAt = 0;
   game.depotIndex = 0;
+  game.bridgeBeat = 0;
+  game.pendingWin = false;
+  game.clearBonus = 0;
+  game.newRecord = false;
+  game.startHigh = game.highScore;
   fireWait = 0;
   audio.refuelWait = 0;
   audio.lowWait = 0;
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
   resetPlayer();
   spawnDepot();
+  placeBridgeArmor();
 }
 
 function sectionStartCamera() {
@@ -1152,6 +1569,7 @@ function sectionStartCamera() {
 function respawnInSection() {
   clearShots();
   clearEnemies();
+  clearTanks();
   clearDepots();
   game.cameraY = sectionStartCamera();
   game.fuel = CONFIG.FUEL_MAX;
@@ -1162,6 +1580,7 @@ function respawnInSection() {
   keys.left = keys.right = keys.up = keys.down = keys.fire = false;
   resetPlayer();
   spawnDepot();
+  placeBridgeArmor();
   game.state = "playing";
 }
 
@@ -1182,7 +1601,7 @@ function loseLife(reason) {
 // -----------------------------------------------------------------------------
 
 function updateFuel(dt) {
-  const drain = keys.up && !keys.down ? CONFIG.FUEL_DRAIN_FAST : CONFIG.FUEL_DRAIN;
+  const drain = (keys.up && !keys.down ? CONFIG.FUEL_DRAIN_FAST : CONFIG.FUEL_DRAIN) * (1 + difficultyT() * 0.4);
   game.fuel -= drain * dt;
   if (game.fuel < CONFIG.FUEL_MAX * 0.22 && game.fuel > 0) {
     audio.lowWait -= dt;
@@ -1199,6 +1618,7 @@ function updateFuel(dt) {
 
 function update(dt) {
   game.time += dt;
+  syncFileMusic();
   updateBlasts(dt);
   if (audio.refuelWait > 0) audio.refuelWait -= dt;
 
@@ -1207,13 +1627,27 @@ function update(dt) {
     return;
   }
 
-  if (game.state === "paused" || game.state === "gameover") return;
+  if (game.state === "paused" || game.state === "gameover" || game.state === "won") return;
 
   if (game.state === "dying") {
     game.dyingTimer -= dt;
     if (game.dyingTimer <= 0) {
-      if (game.lives <= 0) game.state = "gameover";
-      else respawnInSection();
+      if (game.lives <= 0) {
+        saveHighScore();
+        game.state = "gameover";
+      } else respawnInSection();
+    }
+    return;
+  }
+
+  if (game.bridgeBeat > 0) {
+    game.bridgeBeat -= dt;
+    if (game.bridgeBeat <= 0) {
+      game.bridgeBeat = 0;
+      if (game.pendingWin) {
+        saveHighScore();
+        game.state = "won";
+      }
     }
     return;
   }
@@ -1225,13 +1659,14 @@ function update(dt) {
   updateShots(dt);
   updateFire(dt);
   updateEnemies(dt);
+  updateTanks(dt);
   updateDepots(dt);
   resolveHits();
   updateFuel(dt);
 
   if (game.state !== "playing") return;
 
-  if (game.invuln <= 0 && (playerHitsLand() || playerHitsEnemy() || playerHitsBridge())) {
+  if (game.invuln <= 0 && (playerHitsLand() || playerHitsEnemy() || playerHitsTankShot() || playerHitsBridge())) {
     loseLife("crashed");
   }
 
@@ -1289,7 +1724,7 @@ function drawRiver(ctx) {
 }
 
 function drawHud(ctx) {
-  if (game.state === "title" || game.state === "gameover") return;
+  if (game.state === "title" || game.state === "gameover" || game.state === "won") return;
 
   ctx.fillStyle = COLORS.text;
   ctx.textAlign = "left";
@@ -1298,7 +1733,7 @@ function drawHud(ctx) {
   ctx.fillText("SCORE " + game.score, 8, 8);
   ctx.font = "14px Courier New, monospace";
   ctx.fillText("HI " + game.highScore, 8, 28);
-  ctx.fillText("SECTION " + game.section, 8, 46);
+  ctx.fillText("SECTION " + Math.min(game.section, CONFIG.SECTIONS_TO_WIN) + " / " + CONFIG.SECTIONS_TO_WIN, 8, 46);
 
   for (let i = 0; i < game.lives; i += 1) {
     const lx = CONFIG.WIDTH - 18 - i * 22;
@@ -1312,20 +1747,27 @@ function drawHud(ctx) {
     ctx.fill();
   }
 
-  if (audio.muted) {
-    ctx.fillStyle = COLORS.fuelEmpty;
+  if (CONFIG.MUSIC_TRACKS.length) {
+    ctx.font = "11px Courier New, monospace";
     ctx.textAlign = "right";
-    ctx.fillText("MUTED", CONFIG.WIDTH - 8, 46);
+    ctx.textBaseline = "bottom";
+    ctx.fillStyle = music.on ? COLORS.text : COLORS.fuelEmpty;
+    const label = music.on
+      ? "MUSIC ON  " + (music.trackIndex + 1) + "/" + CONFIG.MUSIC_TRACKS.length
+      : "MUSIC OFF";
+    ctx.fillText(label, CONFIG.WIDTH - 8, CONFIG.HEIGHT - 52);
   }
 }
 
 function drawFuelGauge(ctx) {
-  if (game.state === "title" || game.state === "gameover") return;
+  if (game.state === "title" || game.state === "gameover" || game.state === "won") return;
   const x = 56;
   const y = CONFIG.HEIGHT - 38;
   const w = CONFIG.WIDTH - 72;
   const h = 22;
   const frac = game.fuel / CONFIG.FUEL_MAX;
+  const low = frac <= 0.22;
+  const flashOn = !low || Math.floor(game.time * 6) % 2 === 0;
 
   ctx.fillStyle = "#1a1810";
   ctx.fillRect(8, y - 6, CONFIG.WIDTH - 16, h + 12);
@@ -1341,10 +1783,10 @@ function drawFuelGauge(ctx) {
 
   if (frac > 0.45) ctx.fillStyle = COLORS.fuelOk;
   else if (frac > 0.22) ctx.fillStyle = COLORS.fuelLow;
-  else ctx.fillStyle = COLORS.fuelEmpty;
+  else ctx.fillStyle = flashOn ? COLORS.fuelEmpty : "#fff0e8";
   ctx.fillRect(x, y, Math.max(0, w * frac), h);
 
-  ctx.strokeStyle = "#e8d48a";
+  ctx.strokeStyle = low && flashOn ? "#fff0e8" : "#e8d48a";
   ctx.lineWidth = 2;
   ctx.strokeRect(x, y, w, h);
   ctx.lineWidth = 1;
@@ -1354,6 +1796,13 @@ function drawFuelGauge(ctx) {
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.fillText("FUEL", 14, y + h / 2);
+
+  if (low && flashOn && game.fuel > 0) {
+    ctx.fillStyle = COLORS.fuelEmpty;
+    ctx.font = "bold 14px Courier New, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("LOW FUEL", CONFIG.WIDTH / 2, y - 12);
+  }
 }
 
 function drawTitle(ctx) {
@@ -1369,17 +1818,29 @@ function drawTitle(ctx) {
   ctx.fillStyle = COLORS.text;
   ctx.font = "16px Courier New, monospace";
   ctx.fillText("press Enter to start", CONFIG.WIDTH / 2, 268);
+  ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, 298);
 
   ctx.font = "13px Courier New, monospace";
   const lines = [
+    "clear " + CONFIG.SECTIONS_TO_WIN + " sections to win",
     "arrows / WASD   steer",
     "up / down       throttle",
     "space           fire",
-    "P pause    M mute",
+    "P pause",
+    "M music on/off",
+    "[  previous song",
+    "]  next song",
   ];
   for (let i = 0; i < lines.length; i += 1) {
-    ctx.fillText(lines[i], CONFIG.WIDTH / 2, 360 + i * 22);
+    ctx.fillText(lines[i], CONFIG.WIDTH / 2, 350 + i * 22);
   }
+
+  ctx.globalAlpha = 0.7;
+  ctx.font = "11px Courier New, monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText("© 2026 MACIEJ TUREK", CONFIG.WIDTH / 2, CONFIG.HEIGHT - 10);
+  ctx.globalAlpha = 1;
 }
 
 function drawPause(ctx) {
@@ -1401,12 +1862,54 @@ function drawGameOver(ctx) {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = "bold 32px Courier New, monospace";
-  ctx.fillText("GAME OVER", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 50);
+  ctx.fillText("GAME OVER", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 62);
   ctx.font = "18px Courier New, monospace";
-  ctx.fillText("SCORE " + game.score, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 4);
-  ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 24);
+  ctx.fillText("SCORE " + game.score, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 16);
+  ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 12);
+  if (game.newRecord) {
+    ctx.fillStyle = COLORS.playerBody;
+    ctx.font = "bold 16px Courier New, monospace";
+    ctx.fillText("NEW RECORD", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 40);
+    ctx.fillStyle = COLORS.text;
+  }
   ctx.font = "16px Courier New, monospace";
-  ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 64);
+  ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 72);
+}
+
+function drawWin(ctx) {
+  ctx.fillStyle = COLORS.overlay;
+  ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 36px Courier New, monospace";
+  ctx.fillText("YOU WIN", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 70);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = "18px Courier New, monospace";
+  ctx.fillText("SCORE " + game.score, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 16);
+  ctx.fillText("HI " + game.highScore, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 12);
+  if (game.newRecord) {
+    ctx.fillStyle = COLORS.playerBody;
+    ctx.font = "bold 16px Courier New, monospace";
+    ctx.fillText("NEW RECORD", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 40);
+    ctx.fillStyle = COLORS.text;
+  }
+  ctx.font = "16px Courier New, monospace";
+  ctx.fillText("press Enter to restart", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 72);
+}
+
+function drawSectionClear(ctx) {
+  ctx.fillStyle = COLORS.overlay;
+  ctx.fillRect(0, 0, CONFIG.WIDTH, CONFIG.HEIGHT);
+  ctx.fillStyle = COLORS.playerBody;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 28px Courier New, monospace";
+  const cleared = game.section - 1;
+  ctx.fillText("SECTION " + cleared + " CLEAR", CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 - 18);
+  ctx.fillStyle = COLORS.text;
+  ctx.font = "18px Courier New, monospace";
+  ctx.fillText("+" + game.clearBonus, CONFIG.WIDTH / 2, CONFIG.HEIGHT / 2 + 20);
 }
 
 function drawDebug(ctx) {
@@ -1424,8 +1927,10 @@ function draw(ctx) {
 
   if (game.state !== "title") {
     drawBridge(ctx);
+    drawTanks(ctx);
     drawDepots(ctx);
     drawEnemies(ctx);
+    drawTankShots(ctx);
     drawShots(ctx);
     drawPlayer(ctx);
     drawBlasts(ctx);
@@ -1434,6 +1939,8 @@ function draw(ctx) {
   if (game.state === "title") drawTitle(ctx);
   if (game.state === "paused") drawPause(ctx);
   if (game.state === "gameover") drawGameOver(ctx);
+  if (game.state === "won") drawWin(ctx);
+  if (game.state === "playing" && game.bridgeBeat > 0) drawSectionClear(ctx);
 
   drawHud(ctx);
   drawFuelGauge(ctx);
@@ -1474,6 +1981,7 @@ function boot() {
   fitCanvasToWindow();
   game.seed = newSeed();
   game.state = "title";
+  loadHighScore();
   canvas.focus();
   requestAnimationFrame(loop);
 }
